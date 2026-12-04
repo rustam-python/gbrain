@@ -429,7 +429,7 @@ function dotStageSwap(
 }
 
 function safeQuarantineSegment(raw: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'item';
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'item'; // gbrain-allow-ascii-class: quarantine path segment in filenames, not a displayed slug
   return cleaned === raw ? cleaned : `${cleaned}-${sha256(raw).slice(0, 8)}`;
 }
 

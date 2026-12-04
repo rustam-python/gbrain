@@ -13,7 +13,7 @@ must survive every merge:
 - **No Vorflux.** The fork dropped `.github/workflows/vorflux-notify.yml` and
   its test. If upstream re-adds Vorflux machinery, keep the drop unless the
   fork decides otherwise; delete the matching test file and any row in
-  `test/scripts/structural-suites.tsv`.
+  `scripts/structural-suites.tsv`.
 - **Slug guards.** ADR-0001 (Cyrillic slugs) / ADR-0002 and the
   `gbrain-allow-ascii-class` / NFC filename rules are fork additions. Check
   them in any conflict touching `src/core/slug*`, `scripts/` guards, or the
@@ -100,5 +100,6 @@ must survive every merge:
    GitHub CI before merging; past syncs needed follow-up CI-stabilization
    commits (9badca0d9c, f3ccfcef59), so budget for that.
 
+<!-- gbrain-allow-shared-tree-git: this is the "never run" list for fork merges; naming the forbidden commands is the point -->
 10. **Never** `git push` straight to `fork/master`, never rebase merge
     history, never `git add -A` on a shared checkout (use named paths).

@@ -356,7 +356,7 @@ export function readWriteTally(dir: string, epochId: string | null): WriteTallyF
 }
 
 /** How many write samples a serving process sent the child of `session` (supervisor.ts `recordSent`); the child reads it at the end of its input and counts what it never received as lost (`pipe_unflushed`). */
-export const sentPath = (dir: string, session: string): string => join(dir, `write-sent.${session.replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
+export const sentPath = (dir: string, session: string): string => join(dir, `write-sent.${session.replace(/[^A-Za-z0-9_-]/g, '_')}.json`); // gbrain-allow-ascii-class: session id in filenames
 /** The most samples one receipt may stand for: a larger count is not one we can write down (it would be a long loop of durable appends at worker start), so it reads as unreadable. */
 const MAX_SENT = 1_000_000;
 /** A receipt whose file is older than this is one whose worker is gone even if its pid runs (a reused pid), or that names no pid: a live worker removes its receipt within its exit deadline. */
@@ -424,7 +424,7 @@ export function sampleQualifyingWeight(line: string): number {
 export const LOST_NONQUALIFYING: ReadonlySet<string> = new Set(['pipe_unflushed_nonqualifying', 'receipt_orphaned_nonqualifying']);
 
 /** The name a session has in file names, in the tally's `settled` map and on lost lines. */
-export const sessionKey = (session: string): string => session.replace(/[^A-Za-z0-9_-]/g, '_');
+export const sessionKey = (session: string): string => session.replace(/[^A-Za-z0-9_-]/g, '_'); // gbrain-allow-ascii-class: session name in file names and the tally's settled map
 
 /**
  * What a serving process owes the child of one session: the weight of every write sample it accepted for that child (`sampleWeight`), written down durably BEFORE any line it covers reaches the pipe

@@ -224,7 +224,7 @@ export function isRoleAddress(email: string, personNames?: readonly string[]): b
   const at = email.indexOf('@');
   if (at <= 0) return false;
   const local = email.slice(0, at).toLowerCase();
-  const compact = local.replace(/[^a-z]+/g, '');
+  const compact = local.replace(/[^a-z]+/g, ''); // gbrain-allow-ascii-class: email local-part compaction, compared against ASCII role-mailbox names
   if (ROLE_MAILBOXES.has(local) || ROLE_MAILBOXES.has(local.replace(/\d+$/, '')) || ROLE_MAILBOXES.has(compact)) return true;
   const nameTokens = personNames?.length ? new Set(personNames.flatMap(n => nameWords(n))) : null;
   const parts = local.split(/[^a-z]+/).filter(Boolean);

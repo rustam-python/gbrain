@@ -167,7 +167,7 @@ const formatArgv = (argv: readonly string[]): string => argv.map(shellQuote).joi
 function deriveUnusedSourceId(dirPath: string, takenIds: ReadonlySet<string>): string | null {
   const raw = basename(dirPath)
     .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/[^a-z0-9-]+/g, '-') // gbrain-allow-ascii-class: derived source id is a machine identifier, validated by isValidSourceId
     .replace(/-+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 32)
