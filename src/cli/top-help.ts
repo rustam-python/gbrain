@@ -16,6 +16,7 @@ SETUP
   mcp verify --help                 Verify connection, permissions, and memory
   setup claude-code|codex [--dry-run]
                                      Give an agent memory: brain + MCP + hooks, verified (--remove undoes)
+  setup verify [--json]              Verify brain, round-trip, MCP wiring and hook
   init [--pglite|--supabase|--url]   Create brain (PGLite default, no server)
   init --prefer-postgres [--allow-docker]
                                      Postgres-first install ladder (env URL >
@@ -35,6 +36,8 @@ SETUP
   projections drain [--limit n]      Rebuild queued text projections now [--json]
   doctor [--json] [--fast] [--probe-pglite]  Health check (resolver, skills, pgvector, RLS, embeddings; --probe-pglite runs the scratch-store probe)
   integrations [subcommand]          Manage integration recipes (senses + reflexes)
+  telemetry [status|show|off|anonymous|community|forget|pulse]
+                                     Opt-in usage telemetry: off unless you say yes; show prints what is sent
 
 MEMORY (facts agents recall; MEMORY_VERBS v1)
   remember "<fact>" --entity <slug>  Save a fact the user stated, with --provenance; world-visible
@@ -60,7 +63,7 @@ SEARCH
 
 IMPORT/EXPORT
   import <dir> [--no-embed]          Import markdown directory
-  sync [--repo <path>] [flags]       Git-to-brain incremental sync
+  sync [--source <id>] [flags]       Git-to-brain incremental sync
   sync --watch [--interval N]        Continuous sync (loops until stopped)
                                      See also: autopilot --install (continuous daemon).
   sync --all --missing-path skip     Classify sources whose local_path is absent
@@ -128,6 +131,7 @@ TOOLS
   value [--json]                     What your brain holds and has done for you, as counts
   dream [--dry-run] [--json]         Run the overnight maintenance cycle once (cron-friendly).
                                      See also: autopilot --install (continuous daemon).
+  batch status|pickup|release|allow  Opt-in Anthropic batches for atom extraction (half the per-token price)
   compile-context --target <t>       Compile a deterministic, scanned, budgeted context
         [--budget N] [--check]       file (claude-code | codex | openclaw)
   decide <status|probe|enable|...>   System One decision support (Jev); every slot off by default
@@ -174,6 +178,7 @@ SOURCES (multi-repo / multi-brain)
   sources purge [<id>]               Permanently delete archived sources
   sources status                     Per-source dashboard (sync lag, embed coverage)
   guests init [--writer <w>] [--yes] Set up a guest source for outside guests' notes
+  people candidates                  People your chats keep mentioning who have no page yet
   sources --help                     Full subcommand list (rename, default, attach,
                                      current, federate, set-cr-mode, webhook, harden, ...)
   sync --all                         Sync all sources with a local_path
