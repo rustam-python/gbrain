@@ -78,13 +78,13 @@ export const readPageSnapshotsBatch: StoreMember<
   return { snapshots, covered: batch.covered };
 };
 
-type DuplicateInput = { hash: string; frontmatterId?: string | null; excludeSlug?: string };
+type DuplicateInput = { hash: string; frontmatterId?: string | null; excludeSlug?: string; excludeSlugs?: string[] };
 
 const toDuplicate = (row: { slug: string; id: number } | null): { slug: string; id: number } | null =>
   row === null ? null : { slug: row.slug, id: Number(row.id) };
 
 export const findDuplicatePage: StoreMember<[sourceId: string, input: DuplicateInput], { slug: string; id: number } | null> = async (brain, sourceId, input) => {
-  const query = takeOptions('findDuplicatePage', input, ['hash', 'frontmatterId', 'excludeSlug']);
+  const query = takeOptions('findDuplicatePage', input, ['hash', 'frontmatterId', 'excludeSlug', 'excludeSlugs']);
   return toDuplicate(await storeCall({ member: 'findDuplicatePage' }, () => brain.findDuplicatePage(sourceId, query)));
 };
 

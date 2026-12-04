@@ -103,6 +103,7 @@ pub struct DuplicateQuery {
     pub hash: String,
     pub frontmatter_id: Option<String>,
     pub exclude_slug: Option<String>,
+    pub exclude_slugs: Option<Vec<String>>,
 }
 
 /// `purgeDeletedPages` options.
@@ -801,6 +802,7 @@ fn find_duplicate_in(
                 || (fm_id.is_some() && id.as_deref() == fm_id)
         })
         .filter(|p| query.exclude_slug.as_deref() != Some(p.slug.as_str()))
+        .filter(|p| !query.exclude_slugs.as_ref().is_some_and(|slugs| slugs.contains(&p.slug)))
         .min_by(|a, b| {
             let same = |p: &PageRecord| fm_text(&p.frontmatter, "id").as_deref() == fm_id;
             same(b).cmp(&same(a)).then_with(|| a.id.cmp(&b.id))
@@ -1045,9 +1047,9 @@ impl Store {
         Ok(json!({ "covered": snapshots.len(), "snapshots": snapshots }))
     }
 
-    /// `findDuplicatePage(sourceId, { hash, frontmatterId?, excludeSlug? })`: `{ slug, id }` of the
+    /// `findDuplicatePage(sourceId, { hash, frontmatterId?, excludeSlug?, excludeSlugs? })`: `{ slug, id }` of the
     /// live page in the source with that content hash or frontmatter `id`, a frontmatter `id` match
-    /// first, then the lowest id; or `null`.
+    /// first, then the lowest id, skipping `excludeSlug` and every slug of `excludeSlugs`; or `null`.
     pub fn find_duplicate_page(
         &self,
         source_id: &str,

@@ -93,7 +93,7 @@ export const ADAPTER_FILE_DIGESTS: ReadonlyArray<readonly [string, string]> = [
 
   ["store-members/page-body.ts", "df72c09de8050a76959bcc09e0dfb206afc607a0f55b730d16d52cca8280c02b"],
 
-  ["store-members/page-ops.ts", "2f279e7563fd63cb6cd155416d10dd7d257f3917ca07fa0fef8e0f0f919006e9"],
+  ["store-members/page-ops.ts", "9e7b0008df88fadadb2967d32af616ff2d46f1b05f59147c3b1b39bc82647dd0"],
 
   ["store-members/pages.ts", "79c352111dc49fe72cbd86d28f5009ce3d4b0e3f98919235e8fe7ac755ef0646"],
 

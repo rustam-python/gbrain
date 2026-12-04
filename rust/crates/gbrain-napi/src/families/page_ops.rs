@@ -32,7 +32,7 @@ impl Brain {
         })
     }
 
-    /// `findDuplicatePage(sourceId, { hash, frontmatterId?, excludeSlug? })`: `{ slug, id }` or
+    /// `findDuplicatePage(sourceId, { hash, frontmatterId?, excludeSlug?, excludeSlugs? })`: `{ slug, id }` or
     /// `null`.
     #[napi]
     pub fn find_duplicate_page<'env>(
