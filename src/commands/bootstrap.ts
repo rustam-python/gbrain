@@ -149,7 +149,7 @@ Subcommands (run \`gbrain bootstrap status\` first — it is the resume entrypoi
                                   magic moment, scans, hooks smoke). Exit 0 or not done.
   attach [--harness H]            Machine two: adopt a cloned agent workspace.
   harness [--harness claude-code|codex|opencode|all] [--url U | --port N] [--source ID]
-          [--token-name NAME | --token TOK] [--name MCPNAME] [--project DIR]...
+          [--token-name NAME | --token TOK | --token-file PATH] [--name MCPNAME] [--project DIR]...
           [--no-hooks] [--no-capture] [--force] [--status] [--remove [--dry-run]] [--refresh-skills] [--yes] [--json]
           [--seat <label> | --no-seat]
                                   Wire framework-spawned Claude Code / Codex / opencode
@@ -230,7 +230,7 @@ const SUBCOMMAND_HELP: Record<string, string> = {
   // false, so `--help` after the subcommand name ran the harness apply path.
   harness:
     'gbrain bootstrap harness [--harness claude-code|codex|opencode|all] [--url U | --port N] [--source ID]\n' +
-    '                       [--token-name NAME | --token TOK] [--name MCPNAME] [--project DIR]...\n' +
+    '                       [--token-name NAME | --token TOK | --token-file PATH] [--name MCPNAME] [--project DIR]...\n' +
     '                       [--no-hooks] [--no-capture] [--force] [--status] [--remove [--dry-run]] [--yes] [--json]\n' +
     '                       [--seat <label> | --no-seat]\n' +
     '  Wire framework-spawned Claude Code / Codex / opencode sessions to a RUNNING `gbrain serve --http`\n' +
@@ -2066,11 +2066,11 @@ export async function runBootstrap(args: string[], opts: RunBootstrapOpts = {}):
   }
 
   const home = resolveGbrainHome();
+  if (sub === 'verify' && !rest.includes('--workspace')) {
+    const sv = await import('./setup-verify.ts');
+    if (sv.isSetupOnlyInstall(process.cwd(), home)) return sv.runSetupVerify(rest, { delegatedFromBootstrap: true });
+  }
   const t0 = Date.now();
-  // The install log records the PHASE name, and the hooks subcommand is the
-  // 'wire' phase (status.ts phase list) — one mapping, used at every log site.
-  // 'harness' is its own log phase (NOT a status.ts phase — that list is
-  // CI-pinned; install.jsonl phase names are free-form telemetry).
   const logPhaseName = sub === 'hooks' ? 'wire' : sub;
 
   let ws: string;

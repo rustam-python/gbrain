@@ -230,6 +230,45 @@ fn find_duplicate_page_prefers_a_frontmatter_id_match_then_the_lowest_id() {
 }
 
 #[test]
+fn find_duplicate_page_skips_exclude_slugs() {
+    let dir = TempDir::new("ops-dup-excluded-slugs");
+    let store = open(&dir);
+    let a = put(&store, "notes/a", note("A", "same"));
+    let b = put(&store, "notes/b", note("A", "same"));
+    let hash = a["content_hash"].as_str().unwrap().to_string();
+    assert_eq!(
+        b["content_hash"].as_str().unwrap(),
+        hash,
+        "identical bodies hash alike"
+    );
+    let by_hash = store
+        .find_duplicate_page("default", &de(json!({ "hash": hash })))
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_hash["slug"], "notes/a", "the lowest id wins");
+    let one = store
+        .find_duplicate_page(
+            "default",
+            &de(json!({ "hash": hash, "excludeSlugs": ["notes/a"] })),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(one["slug"], "notes/b");
+    let empty = store
+        .find_duplicate_page("default", &de(json!({ "hash": hash, "excludeSlugs": [] })))
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty["slug"], "notes/a", "an empty list excludes nothing");
+    let both = store
+        .find_duplicate_page(
+            "default",
+            &de(json!({ "hash": hash, "excludeSlugs": ["notes/a", "notes/b"] })),
+        )
+        .unwrap();
+    assert!(both.is_none());
+}
+
+#[test]
 fn soft_delete_pages_reports_only_real_transitions() {
     let dir = TempDir::new("ops-soft");
     let store = open(&dir);
