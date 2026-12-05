@@ -1,9 +1,10 @@
 /**
- * #10450: a contact whose display name has no ASCII letters or digits (张三, Иван) slugged to nothing, and the
- * contacts sweep dropped it even with an email or phone, while the sync reported success. Such a contact now keeps the
- * stable id path nameless phone contacts already use, with its own name on the page. The shared Google and Apple apply
- * step also checks the path it finally renders: one another contact still owns refuses the contact before anything is
- * written or retired, and a hand-authored page there is left alone.
+ * #10450, adapted to this fork's NFC slugs: upstream slugged a contact whose display name had no ASCII letters or
+ * digits (张三, Иван) to its stable id path; the fork (ADR-0002, src/core/cjk.ts) slugs such names to their own NFC
+ * spelling, so only a name that slugs to nothing at all (🙂, whitespace) keeps the id path. Everything #10450 added
+ * around that — the id-path fallback whenever a contact has an email or phone, the ownership re-check before anything
+ * is written or retired, the disambiguation on a name collision, the hand-authored skip — is kept and tested here
+ * against the fork's slugs.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 
@@ -24,12 +25,21 @@ const DIR = 'contacts';
 const contact = (over: Partial<ContactData> = {}): ContactData => ({ resourceName: 'people/c10450', displayName: '张三', emails: ['zhang@example.com'],
   phones: [], organization: null, title: null, groups: [], deleted: false, ...over });
 
-describe('non-ASCII contact names render (#10450)', () => {
-  for (const displayName of ['张三', '山田太郎', 'Иван Петров', '🙂', '   ']) {
+describe('non-ASCII contact names render (#10450, fork NFC slugs)', () => {
+  const idPath = contactIdSlug('people/c10450', DIR);
+  // The fork's slugifyText keeps a CJK/Cyrillic name in its own spelling and lowercases Latin ones; only a name with
+  // no slug characters at all falls back to the stable id path (#10450).
+  const forkSlug: Array<[string, string]> = [
+    ['张三', `${DIR}/张三`],
+    ['山田太郎', `${DIR}/山田太郎`],
+    ['Иван Петров', `${DIR}/иван-петров`],
+    ['🙂', idPath],
+    ['   ', idPath],
+  ];
+  for (const [displayName, path] of forkSlug) {
     for (const reach of [{ emails: ['zhang@example.com'], phones: [] }, { emails: [], phones: ['+12025550123'] }]) {
-      test(`${JSON.stringify(displayName)} with ${reach.emails.length ? 'an email' : 'only a phone'} keeps the id path and its name`, () => {
+      test(`${JSON.stringify(displayName)} with ${reach.emails.length ? 'an email' : 'only a phone'} keeps its slug and its name`, () => {
         const c = contact({ displayName, ...reach });
-        const path = contactIdSlug(c.resourceName, DIR);
         expect(personSlugFromContact(c, false, DIR)).toBe(path);
         const page = renderPersonPage(c, false, DIR);
         expect(page?.relPath).toBe(`${path}.md`);
@@ -40,19 +50,27 @@ describe('non-ASCII contact names render (#10450)', () => {
     }
   }
 
-  test('two contacts with the same non-ASCII name get two pages; a rename keeps the path', () => {
+  test('two contacts with the same non-ASCII name share a base slug; disambiguation separates them', () => {
     const first = contact();
     const second = contact({ resourceName: 'people/c10451', emails: ['zhang.other@example.com'] });
-    expect(personSlugFromContact(first, false, DIR)).not.toBe(personSlugFromContact(second, false, DIR));
-    expect(personSlugFromContact({ ...first, displayName: '李四' }, false, DIR)).toBe(personSlugFromContact(first, false, DIR));
+    // The fork's slug follows the name, so both 张三 contacts derive the same base slug — the sweep disambiguates.
+    expect(personSlugFromContact(first, false, DIR)).toBe(personSlugFromContact(second, false, DIR));
+    expect(personSlugFromContact(second, true, DIR)).toBe(`${DIR}/张三-${sha8('people/c10451')}`);
+    // A rename derives a different slug; the apply step lands the new page before retiring the old one.
+    expect(personSlugFromContact({ ...first, displayName: '李四' }, false, DIR)).toBe(`${DIR}/李四`);
   });
 
-  test('ASCII names keep their paths, and a contact with neither email nor phone still has no page', () => {
+  test('ASCII names keep their paths, and a contact with no name, email or phone still has no page', () => {
     expect(personSlugFromContact(contact({ displayName: 'Alice Example' }), false, DIR)).toBe(`${DIR}/alice-example`);
-    expect(personSlugFromContact(contact({ displayName: 'Zoë 张' }), false, DIR)).toBe(`${DIR}/zo`);
+    // The fork's NFC slug keeps the CJK character in 'Zoë 张' instead of upstream's ASCII-only 'zo'.
+    expect(personSlugFromContact(contact({ displayName: 'Zoë 张' }), false, DIR)).toBe(`${DIR}/zoe-张`);
     expect(personSlugFromContact(contact({ displayName: null }), false, DIR)).toBe(`${DIR}/zhang`);
-    expect(personSlugFromContact(contact({ emails: [], phones: [] }), false, DIR)).toBeNull();
+    // The reachability gate lives in renderPersonPage: a named contact with neither email nor phone derives its
+    // name slug but renders no page (upstream #10450 slugged such a contact to nothing instead).
+    expect(personSlugFromContact(contact({ emails: [], phones: [] }), false, DIR)).toBe(`${DIR}/张三`);
     expect(renderPersonPage(contact({ emails: [], phones: [] }), false, DIR)).toBeNull();
+    expect(personSlugFromContact(contact({ displayName: null, emails: [], phones: [] }), false, DIR)).toBeNull();
+    expect(renderPersonPage(contact({ displayName: null, emails: [], phones: [] }), false, DIR)).toBeNull();
   });
 });
 
@@ -77,14 +95,16 @@ function directory(provider: 'google' | 'apple', id: string, name = '张三') {
     skippedHandAuthored: (relPath) => { skipped.push(relPath); },
     applied: () => {},
   };
-  return { pages, writes, removes, skipped, io, path: `${contactIdSlug(id, DIR)}.md` };
+  // The fork lands a contact on its NFC name slug, not on the id path (#10450 upstream).
+  const baseSlug = provider === 'google' ? personSlugFromContact(data, false, DIR) : appleBaseSlug(apple, DIR);
+  return { pages, writes, removes, skipped, io, path: `${baseSlug}.md` };
 }
 
 for (const provider of ['google', 'apple'] as const) {
   describe(`${provider} contact apply with a non-ASCII name (#10450)`, () => {
     const id = provider === 'google' ? 'people/c10450' : 'apple-10450';
 
-    test('lands on the id path, retires the page it owned before, and a repeat changes nothing', async () => {
+    test('lands on the name path, retires the page it owned before, and a repeat changes nothing', async () => {
       const d = directory(provider, id);
       d.pages.set(`${DIR}/old-name.md`, { owner: id, body: 'old' });
       await applyContactPage(id, false, d.io);
@@ -98,7 +118,10 @@ for (const provider of ['google', 'apple'] as const) {
 
     test('refuses a path another contact owns before writing or retiring anything', async () => {
       const d = directory(provider, id);
+      // The fork's name slug disambiguates on a collision, so the #10450 re-check refuses only when the
+      // disambiguated path is owned too — both the base path and its disambiguated twin are set here.
       d.pages.set(d.path, { owner: 'someone-else', body: 'keep this' });
+      d.pages.set(`${DIR}/张三-${sha8(id)}.md`, { owner: 'someone-else-too', body: 'also keep' });
       d.pages.set(`${DIR}/old-name.md`, { owner: id, body: 'old' });
       const before = structuredClone([...d.pages]);
       const refused = await applyContactPage(id, false, d.io).then(() => null, (e: unknown) => e);
@@ -121,7 +144,7 @@ for (const provider of ['google', 'apple'] as const) {
       expect(d.writes).toEqual([]);
     });
 
-    test('leaves a hand-authored page at the id path alone', async () => {
+    test('leaves a hand-authored page at the contact\'s path alone', async () => {
       const d = directory(provider, id);
       d.pages.set(d.path, { owner: 'hand-authored', body: 'my notes' });
       await applyContactPage(id, false, d.io);
@@ -157,9 +180,11 @@ describe('the managed contacts sweep imports non-ASCII names (#10450)', () => {
     for (const engine of engines) {
       const f = await boundSource(engine, config);
       const cfg = parseGoogleSourceConfig(config, f.dir);
-      // An ASCII name that slugs to exactly the id path of the non-Latin contact listed after it.
+      // A name that slugs to nothing (🙂) keeps the id path (#10450), and that fallback ignores disambiguation, so an
+      // ASCII name that slugs to exactly that id path holds instead of renaming — the fork's NFC names disambiguate.
+      const nameless = { resourceName: 'people/c1', names: [{ displayName: '🙂' }], emailAddresses: [{ value: 'zhang@example.com' }] };
       const squatter = { resourceName: 'people/c9', names: [{ displayName: `Contact ${sha8('people/c1')}` }], emailAddresses: [{ value: 'carol@example.com' }] };
-      const result = await runGoogleSync(engine, f.id, cfg, options, listing([squatter, people[0], people[2]]));
+      const result = await runGoogleSync(engine, f.id, cfg, options, listing([squatter, nameless, people[2]]));
       await settleConnectorWrites(engine, f.id);
       await disposePersistenceConsumer(engine);
       expect(result.status).toBe('partial');
@@ -193,8 +218,10 @@ describe('the managed contacts sweep imports non-ASCII names (#10450)', () => {
       const rows = await engine.executeRaw<{ slug: string; title: string }>('SELECT slug, title FROM pages WHERE source_id=$1 AND deleted_at IS NULL', [f.id]);
       expect(rows.sort((a, b) => a.title < b.title ? -1 : 1)).toEqual([
         { slug: `${DIR}/alice-example`, title: 'Alice Example' },
-        { slug: contactIdSlug('people/c1', DIR), title: '张三' },
-        { slug: contactIdSlug('people/c2', DIR), title: '李四' },
+        // The fork's NFC slugs: the CJK name IS the page slug (ADR-0002), not upstream's id path. 王五 has neither
+        // email nor phone, so renderPersonPage renders it no page at all.
+        { slug: `${DIR}/张三`, title: '张三' },
+        { slug: `${DIR}/李四`, title: '李四' },
       ].sort((a, b) => a.title < b.title ? -1 : 1));
     }
   }), 120_000);

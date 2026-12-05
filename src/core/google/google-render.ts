@@ -421,7 +421,9 @@ export function personSlugFromContact(c: ContactData, disambiguate = false, dir:
   const base = c.displayName ?? c.emails[0]?.split('@')[0] ?? null;
   if (!base) return c.phones.length > 0 ? contactIdSlug(c.resourceName, dir) : null;
   const slug = slugifyText(base, 64);
-  if (!slug) return null;
+  // #10450 (fork NFC variant): a name that slugs to nothing (emoji-only, whitespace) keeps the stable id path
+  // whenever the contact has an email or phone; CJK/Cyrillic names slug to their own NFC name instead.
+  if (!slug) return c.emails.length > 0 || c.phones.length > 0 ? contactIdSlug(c.resourceName, dir) : null;
   // Two different contacts named "John Smith" must not fight over one page —
   // the caller requests disambiguation when the base slug is already owned
   // by a DIFFERENT google_contact_id.
