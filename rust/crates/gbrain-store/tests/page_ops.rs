@@ -236,14 +236,21 @@ fn find_duplicate_page_skips_exclude_slugs() {
     let a = put(&store, "notes/a", note("A", "same"));
     let b = put(&store, "notes/b", note("A", "same"));
     let hash = a["content_hash"].as_str().unwrap().to_string();
-    assert_eq!(b["content_hash"].as_str().unwrap(), hash, "identical bodies hash alike");
+    assert_eq!(
+        b["content_hash"].as_str().unwrap(),
+        hash,
+        "identical bodies hash alike"
+    );
     let by_hash = store
         .find_duplicate_page("default", &de(json!({ "hash": hash })))
         .unwrap()
         .unwrap();
     assert_eq!(by_hash["slug"], "notes/a", "the lowest id wins");
     let one = store
-        .find_duplicate_page("default", &de(json!({ "hash": hash, "excludeSlugs": ["notes/a"] })))
+        .find_duplicate_page(
+            "default",
+            &de(json!({ "hash": hash, "excludeSlugs": ["notes/a"] })),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(one["slug"], "notes/b");

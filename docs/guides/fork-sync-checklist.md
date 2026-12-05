@@ -100,6 +100,7 @@ must survive every merge:
    GitHub CI before merging; past syncs needed follow-up CI-stabilization
    commits (9badca0d9c, f3ccfcef59), so budget for that.
 
-<!-- gbrain-allow-shared-tree-git: this is the "never run" list for fork merges; naming the forbidden commands is the point -->
+<!-- gbrain-allow-shared-tree-git-begin: this is the "never run" list for fork merges; naming the forbidden commands is the point -->
 10. **Never** `git push` straight to `fork/master`, never rebase merge
     history, never `git add -A` on a shared checkout (use named paths).
+<!-- gbrain-allow-shared-tree-git-end -->

@@ -802,7 +802,12 @@ fn find_duplicate_in(
                 || (fm_id.is_some() && id.as_deref() == fm_id)
         })
         .filter(|p| query.exclude_slug.as_deref() != Some(p.slug.as_str()))
-        .filter(|p| !query.exclude_slugs.as_ref().is_some_and(|slugs| slugs.contains(&p.slug)))
+        .filter(|p| {
+            !query
+                .exclude_slugs
+                .as_ref()
+                .is_some_and(|slugs| slugs.contains(&p.slug))
+        })
         .min_by(|a, b| {
             let same = |p: &PageRecord| fm_text(&p.frontmatter, "id").as_deref() == fm_id;
             same(b).cmp(&same(a)).then_with(|| a.id.cmp(&b.id))
