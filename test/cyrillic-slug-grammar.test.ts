@@ -293,9 +293,12 @@ describe('ADR-0001 consequence: enrichEntity merges the two spellings', () => {
     const failing = failingEngine((key) => key === 'setPageAliases' && !tripped && (tripped = true));
 
     try {
+      // Pin the publication failure's message: a bare rejects.toThrow() also
+      // passes when the handler rejects for an unrelated reason and the
+      // injection never fired, leaving this test green without its point.
       await expect(
         extraction_review.handler({ ...reviewCtx(), engine: failing }, { action: 'promote', slugs: [stub.slug] }),
-      ).rejects.toThrow();
+      ).rejects.toThrow('Publication failed on an unexpected owner exception');
 
       // Still quarantined => the same command fixes it.
       const mid = await engine.getPage(stub.slug);
@@ -314,6 +317,10 @@ describe('ADR-0001 consequence: enrichEntity merges the two spellings', () => {
       // its injection into a later test's promote.
       tripped = true;
       await disposePersistenceConsumer(failing);
+      // The retry above leaves a consumer on the real engine too. Dispose it
+      // here so this test never leans on the next test's pre-inject dispose to
+      // clean it up — a test inserted between the two would re-open the leak.
+      await disposePersistenceConsumer(engine);
     }
   });
 
@@ -341,9 +348,11 @@ describe('ADR-0001 consequence: enrichEntity merges the two spellings', () => {
     const failing = failingEngine((key) => armed && key === 'putPage');
 
     try {
+      // Same pin as the test above: the rejection must be the publication
+      // failure the injection produces, not any early unrelated failure.
       await expect(
         extraction_review.handler({ ...reviewCtx(), engine: failing }, { action: 'promote', slugs: [stub.slug] }),
-      ).rejects.toThrow();
+      ).rejects.toThrow('Publication failed on an unexpected owner exception');
 
       const after = await engine.getPage(stub.slug);
       expect(isUnverifiedExtraction(after!.frontmatter)).toBe(true);
