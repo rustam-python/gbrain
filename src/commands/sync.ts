@@ -38,7 +38,7 @@ export interface SyncResult {
   /** #6948: held duplicate-origin files whose verified twins this sync merged, or why it left them (repair/origin-twins-heal.ts). */
   origin_twins_resolved?: import('../core/repair/origin-twins-heal.ts').OriginHealReport;
   /** #6722: pages this run left large or embed_skip (chunked, keyword-searchable) and their embedding state. */ size_states?: import('../core/page-embedding-budget.ts').SyncSizeStates;
-  status: 'up_to_date' | 'synced' | 'first_sync' | 'dry_run' | 'blocked_by_failures' | 'partial';
+  status: 'up_to_date' | 'synced' | 'first_sync' | 'dry_run' | 'blocked_by_failures' | 'partial'; /** True on a plain-directory source's first sync. */ firstSync?: boolean;
   fromCommit: string | null;
   toCommit: string;
   added: number;
@@ -81,7 +81,7 @@ export interface SyncResult {
   reason_trailers_malformed?: number;
   /** #5459 (P4.5): live pages a `--full` tree walk kept because their file is in the working tree and their import provenance is the working tree or unknown. */
   working_tree_kept?: number;
-  /** #8007: pages whose file is gone kept because gbrain.yml's storage section is invalid. */ storage_invalid_kept?: number;
+  /** #8007: pages whose file is gone kept because gbrain.yml's storage section is invalid. */ storage_invalid_kept?: number; /** #7130: deletes a managed pass withheld; nothing was deleted. */ deletes_withheld?: import('../core/persistence/sync-pass-status.ts').SyncDeletesWithheld;
   /**
    * Aggregated alias/undeclared explicit-type warnings (schema.type_warnings,
    * default on) — one entry per distinct non-canonical type this run.
@@ -398,7 +398,7 @@ export interface SyncOpts {
   /** #5984: wall-clock ms the current drain started; managed cursors measure their rate from it. */ drainStartedAt?: number;
   /** Test seam: how often the drain's governor looks and how long it confirms a blocker (`DrainInput.governMs`). */ governMs?: number;
   /** #5984: `--no-bulk`; and the drain's resolved bulk settings (internal; absent = one request per pass step). */ noBulk?: boolean; bulk?: import('../core/persistence/sync-group.ts').BulkSettings;
-  /** #5984 lanes: `--lanes N` (1..16) or `--no-lanes` (1). */ lanes?: number;
+  /** #5984 lanes: `--lanes N` (1..16) or `--no-lanes` (1); GST-4330 local checkout rebind opt-in and fail-closed remote marker. */ lanes?: number; rebindCheckout?: boolean; remote?: boolean;
 }
 
 // The git-plumbing cluster (git(), discoverGitRoot, createSyncBaselineCommit,

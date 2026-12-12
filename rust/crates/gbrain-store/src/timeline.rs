@@ -251,14 +251,12 @@ pub(crate) fn remove_entry_by_id(
 
 /// The next timeline entry id, from the same counter `addTimelineEntry` uses (the `serial`).
 // timeline_queries (upsertEventProjection) is the first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn next_entry_id(tx: &mut dyn KvWrite) -> Result<u64> {
     next_id(tx, NEXT_TIMELINE_ID)
 }
 
 /// The entry at `E page_id date id`, if there is one.
 // timeline_queries (upsertEventProjection) is the first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_entry(
     read: &dyn KvRead,
     page_id: u64,
@@ -278,7 +276,6 @@ pub(crate) fn read_entry(
 /// resets `G` to the newest `created_at` of the rows left, or deletes it when no row is left. On a
 /// refusal the caller returns the error, so the write transaction keeps nothing.
 // timeline_queries (upsertEventProjection) is the first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn put_entry(
     tx: &mut dyn KvWrite,
     old: Option<&TimelineRecord>,
@@ -651,12 +648,12 @@ impl Store {
             {
                 let keep = |row: &TimelineRecord| -> Result<bool> {
                     if !trust.admits(&*read, "timeline_entries", row.id, row.trust.tier())?
-                        || (options.eligible_only
-                            && crate::generations::needs_rederive::is_marked(
-                                &*read,
-                                "timeline_entries",
-                                row.id,
-                            )?)
+                        || crate::generations::timeline_hidden_by_rederive(
+                            &*read,
+                            row.id,
+                            row.page_id,
+                            row.event_page_id,
+                        )?
                     {
                         return Ok(false);
                     }

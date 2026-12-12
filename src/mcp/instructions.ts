@@ -119,7 +119,7 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
   // carries no `referenced_by`, so the clause names only the fields those rows carry on this brain.
   const refs = content?.references ?? DEFAULT_REFERENCES;
   const namesRow = refs.records ? `; a \`names\` row lists \`records\` by type${refs.namesRow ? ', and its `next` opens the card' : ''}` : refs.namesRow ? '; a `names` row\'s `next` opens the card' : '';
-  const brief = c('entity') ? `For a brief on an account, person or company, walk the \`entity\` card's \`referenced_by\`${c('get_backlinks') ? ' or `get_backlinks`' : ''} by type${namesRow}.` : null;
+  const brief = c('entity') ? `For a brief on an account/person/company, walk \`entity\` (include_meta) \`referenced_by\`${c('get_backlinks') ? ' or `get_backlinks`' : ''} by type${namesRow}.` : null;
   if (brief && !any('search', 'query')) out.push(brief);
   if (any('search', 'query')) {
     // Cat 40 (#5932): measured answer-completeness guidance. Cat 40 Hard round 4: separate parts stay separate,
@@ -191,7 +191,7 @@ export function buildMcpInstructions(opts?: { writeback?: AmbientWritebackOpts |
     : '';
   let text = `GBrain agent operating contract (apply on every cold start):\n${hidden}${clauses.map((c, i) => `${i + 1}. ${c}`).join('\n')}`;
   if (tools?.statusLine) text += `\n${tools.statusLine}`;
-  if (opts?.writeback) text += `\n\n${buildAmbientWritebackSection(opts.writeback)}`;
+  if (opts?.writeback) text += `\n\n${buildAmbientWritebackSection({ ...opts.writeback, recallAvailable: opts.writeback.recallAvailable ?? (tools ? tools.callable('recall') : true) })}`;
   const tail = tools?.readiness ? readinessTail(tools.readiness, tools.callable) : null;
   if (tail) text += `\n\n${tail}`;
   return text;

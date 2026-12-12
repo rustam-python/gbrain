@@ -577,24 +577,24 @@ describe('link validator', () => {
     expect(normalizeToSlug('people/%D0%B0%2F%D0%B1.md')).toBeNull();
   });
 
-  test('checks dotted and percent-encoded page links; an image link stays a warning', async () => {
+  test('checks dotted and percent-encoded page links; a file link stays a warning', async () => {
     await engine.putPage('notes/v1.0.0', { type: 'note', title: 'v1', compiled_truth: 'x', frontmatter: {} });
     const findings = await linkValidator.validate({
       slug: 'people/bob',
       type: 'person',
       compiledTruth: 'See [v1](../notes/v1.0.0.md), [v2](../notes/v2.0.0.md), '
-        + '[Алиса](../people/%D0%B0%D0%BB%D0%B8%D1%81%D0%B0.md) and ![photo](images/photo.png).',
+        + '[Алиса](../people/%D0%B0%D0%BB%D0%B8%D1%81%D0%B0.md) and [photo](images/photo.png).',
       timeline: '',
       frontmatter: {},
       engine,
     });
     const errors = findings.filter(f => f.severity === 'error').map(f => f.message);
     expect(errors).toEqual([
-      'Dangling wikilink to notes/v2.0.0 (no such page; ../notes/v2.0.0.md from people/bob resolves there)',
-      'Dangling wikilink to people/алиса (no such page; ../people/%D0%B0%D0%BB%D0%B8%D1%81%D0%B0.md from people/bob resolves there)',
+      'Dangling wikilink to notes/v2.0.0 (href: ../notes/v2.0.0.md)',
+      'Dangling wikilink to people/алиса (href: ../people/%D0%B0%D0%BB%D0%B8%D1%81%D0%B0.md)',
     ]);
     expect(findings.filter(f => f.severity === 'warning').map(f => f.message))
-      .toEqual(['Unresolvable link path: images/photo.png']);
+      .toEqual(['Unresolvable relative link path: images/photo.png']);
   });
 
   test('isExternalUrl detects http(s)', () => {

@@ -10,8 +10,8 @@
 //! listPageStatusByRef, listRecordMetadataRows, readReferrerGroupRows, readReferrerPageDetails, readReferrerTargetCounts,
 //! countSearchVectorRows.
 //!
-//! The state itself (stints, status, evidence hash) is built by the pure TypeScript builder in
-//! `src/core/link-relationships.ts` on every engine; the store only keeps rows.
+//! Served link writers build state natively in `relationship_refresh`, matching the pure TypeScript
+//! builder. Public evidence and state methods share the same transaction-local helpers.
 //!
 //! Keys: both record kinds sit under the link_queries tag, keyed by the source of the
 //! relationship's from page, so a source delete through `link_queries::remove_source_rows`
@@ -32,6 +32,7 @@ use super::{InboundCountInput, Pages, QUARANTINE_KEY, origin_links};
 use crate::env::{iso, parse_iso};
 use crate::error::{CONSTRAINT_VIOLATION, INVALID_ARGUMENT, Result, StoreError};
 use crate::facts::{OwnerOnlyCache, PrivacyPolicy, page_hidden};
+use crate::generations::needs_rederive::page_marked;
 use crate::kv::{KvRead, KvWrite, scan_prefix};
 use crate::links::{LinkRecord, in_links, out_links, put_link};
 use crate::pages::{PageRecord, all_pages, next_id, read_page, read_page_by_id};
@@ -169,7 +170,7 @@ pub struct EvidenceInput {
 }
 
 /// One assertion row (`links` evidence).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssertionRow {
     pub from_page_id: u64,
     pub to_page_id: u64,
@@ -182,7 +183,7 @@ pub struct AssertionRow {
 }
 
 /// One transition row (`link_transitions` evidence).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransitionRow {
     pub from_page_id: u64,
     pub to_page_id: u64,
@@ -197,7 +198,7 @@ pub struct TransitionRow {
 }
 
 /// One existing state row.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExistingRow {
     pub from_page_id: u64,
     pub to_page_id: u64,
@@ -209,7 +210,7 @@ pub struct ExistingRow {
 }
 
 /// What `readLinkRelationshipEvidence` returns.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelationshipEvidence {
     pub assertions: Vec<AssertionRow>,
     pub transitions: Vec<TransitionRow>,
@@ -217,7 +218,7 @@ pub struct RelationshipEvidence {
 }
 
 /// One upsert row of `writeLinkRelationshipState`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RelationshipUpsert {
     pub from_page_id: u64,
@@ -240,7 +241,7 @@ pub struct RelationshipUpsert {
 }
 
 /// One removal of `writeLinkRelationshipState`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RelationshipRemoval {
     pub from_page_id: u64,
@@ -251,7 +252,7 @@ pub struct RelationshipRemoval {
 
 /// `writeLinkRelationshipState`: the rows to write and remove, and how many of the upserts the
 /// builder counted as changed.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct StateWrite {
     pub upserts: Vec<RelationshipUpsert>,
@@ -754,6 +755,9 @@ impl ReferrerScope<'_> {
         let Some(target) = live_page(read, source_id, slug)? else {
             return Ok(None);
         };
+        if page_marked(read, target.id)? {
+            return Ok(None);
+        }
         if let Some(policy) = self.exclude_private
             && page_hidden(read, &target, policy)?
         {
@@ -774,6 +778,9 @@ impl ReferrerScope<'_> {
         let mut refs = BTreeSet::new();
         for target in targets {
             for link in in_links(read, *target)? {
+                if link.touches_marked_page(read)? {
+                    continue;
+                }
                 if let Some(policy) = self.exclude_private
                     && !link_origin_shown(pages, &link, policy)?
                 {
@@ -856,6 +863,15 @@ const REFERRER_BODY_CHARS: usize = 4000;
 pub struct SearchVectorCounts {
     pub pages: u64,
     pub chunks: u64,
+}
+
+/// One bounded keyset scan for the native keyword index. The index is updated
+/// with its rows, so a backfill only needs the SQL-compatible progress cursor.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchVectorBackfillBatch {
+    pub hi: u64,
+    pub n: u64,
+    pub last: u64,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1249,7 +1265,7 @@ fn links_touching_page(
 }
 
 /// The keys `relationshipKeysForOrigin` reads, inside a read or a write.
-fn keys_for_origin(
+pub(super) fn keys_for_origin(
     read: &dyn KvRead,
     page_id: u64,
     link_types: &[String],
@@ -1460,6 +1476,153 @@ fn status_value(page: &PageRecord) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Shared evidence read on the caller's transaction snapshot.
+pub(crate) fn read_evidence(
+    read: &dyn KvRead,
+    input: &EvidenceInput,
+) -> Result<RelationshipEvidence> {
+    let mut pages = Pages::new(read);
+    let policy = input
+        .origin_policy
+        .as_ref()
+        .ok_or_else(|| invalid("readLinkRelationshipEvidence needs originPolicy"))?;
+    let mut evidence = RelationshipEvidence {
+        assertions: Vec::new(),
+        transitions: Vec::new(),
+        existing: Vec::new(),
+    };
+    for key in &input.keys {
+        let from = pages.get(key.from_page_id)?.filter(|p| live(p));
+        let to = pages.get(key.to_page_id)?.filter(|p| live(p));
+        if let (Some(from), Some(_)) = (&from, &to) {
+            for link in links_of(read, key)? {
+                let origin_id = link.origin_page_id.unwrap_or(link.from_page_id);
+                let Some(origin) = pages.get(origin_id)? else {
+                    continue;
+                };
+                if !live(&origin) || origin.source_id != from.source_id {
+                    continue;
+                }
+                evidence.assertions.push(AssertionRow {
+                    from_page_id: key.from_page_id,
+                    to_page_id: key.to_page_id,
+                    link_type: key.link_type.clone(),
+                    origin_id,
+                    tense: link
+                        .assertion_tense
+                        .clone()
+                        .unwrap_or_else(|| "present".to_string()),
+                    created_at: iso_ms(link.created_at_us),
+                    source_id: from.source_id.clone(),
+                    origin_public: !page_hidden(read, &origin, policy)?,
+                });
+            }
+            for (_, t) in transitions_of(read, key)? {
+                let origin_public = match t.origin_page_id {
+                    None => true,
+                    Some(id) => match pages.get(id)? {
+                        Some(o) if live(&o) && o.source_id == from.source_id => {
+                            !page_hidden(read, &o, policy)?
+                        }
+                        _ => continue,
+                    },
+                };
+                evidence.transitions.push(TransitionRow {
+                    from_page_id: key.from_page_id,
+                    to_page_id: key.to_page_id,
+                    link_type: key.link_type.clone(),
+                    origin_id: t.origin_page_id,
+                    kind: t.kind,
+                    occurred_on: t.occurred_on,
+                    producer: t.producer,
+                    created_at: iso_ms(t.created_at_us),
+                    source_id: from.source_id.clone(),
+                    origin_public,
+                });
+            }
+        }
+        for (_, r) in relationships_of(read, key)? {
+            evidence.existing.push(ExistingRow {
+                from_page_id: r.from_page_id,
+                to_page_id: r.to_page_id,
+                link_type: r.link_type,
+                scope: r.scope,
+                recorded_at: iso_ms(r.recorded_at_us),
+                retired_at: r.retired_at_us.map(iso_ms),
+                evidence_hash: r.evidence_hash,
+            });
+        }
+    }
+    Ok(evidence)
+}
+
+/// Shared state write inside the caller's transaction.
+pub(crate) fn write_state(tx: &mut dyn KvWrite, input: &StateWrite, now: i64) -> Result<u64> {
+    for row in &input.upserts {
+        check_upsert(row)?;
+    }
+    for row in &input.upserts {
+        let key = RelationshipKey::new(row.from_page_id, row.to_page_id, &row.link_type);
+        let source = key_source(&*tx, key.from_page_id)?.ok_or_else(|| {
+            StoreError::new(
+                CONSTRAINT_VIOLATION,
+                "link_relationships_from_page_id_fkey: the from page does not exist",
+            )
+        })?;
+        if read_page_by_id(&*tx, key.to_page_id)?.is_none() {
+            return Err(StoreError::new(
+                CONSTRAINT_VIOLATION,
+                "link_relationships_to_page_id_fkey: the to page does not exist",
+            ));
+        }
+        let mut row_key = pair_prefix(&source, RELATIONSHIP, &key);
+        row_key.extend_from_slice(row.scope.as_bytes());
+        let recorded = parse_time("recorded_at", &row.recorded_at)?;
+        let prior: Option<RelationshipRecord> = crate::get_json(&*tx, &row_key)?;
+        let record = RelationshipRecord {
+            from_page_id: row.from_page_id,
+            to_page_id: row.to_page_id,
+            link_type: row.link_type.clone(),
+            scope: row.scope.clone(),
+            source_id: row.source_id.clone(),
+            semantics: row.semantics.clone(),
+            valid_ranges: canonical_multirange(&row.valid_ranges)?,
+            status_now: row.status_now.clone(),
+            first_start: row.first_start.clone(),
+            last_start: row.last_start.clone(),
+            last_end: row.last_end.clone(),
+            undated_present: row.undated_present,
+            undated_past: row.undated_past,
+            disputed: row.disputed,
+            recorded_at_us: prior
+                .as_ref()
+                .map_or(recorded, |p| p.recorded_at_us.min(recorded)),
+            retired_at_us: row
+                .retired_at
+                .as_deref()
+                .map(|t| parse_time("retired_at", t))
+                .transpose()?,
+            evidence_hash: row.evidence_hash.clone(),
+            refreshed_at_us: now,
+        };
+        put_json(tx, &row_key, &record)?;
+    }
+    let mut removed = 0;
+    for row in &input.removals {
+        let key = RelationshipKey::new(row.from_page_id, row.to_page_id, &row.link_type);
+        let Some(source) = key_source(&*tx, key.from_page_id)? else {
+            continue;
+        };
+        let mut row_key = pair_prefix(&source, RELATIONSHIP, &key);
+        row_key.extend_from_slice(row.scope.as_bytes());
+        if tx.get(&row_key)?.is_some() {
+            tx.delete(&row_key)?;
+            removed += 1;
+        }
+    }
+    Ok(input.changed + removed)
+}
+
 impl Store {
     /// `readLinkRelationshipEvidence`: the assertions, transitions and state rows of the keys.
     pub fn read_link_relationship_evidence(
@@ -1467,151 +1630,12 @@ impl Store {
         input: &EvidenceInput,
     ) -> Result<RelationshipEvidence> {
         let read = self.read()?;
-        let read = &*read;
-        let mut pages = Pages::new(read);
-        let policy = input
-            .origin_policy
-            .as_ref()
-            .ok_or_else(|| invalid("readLinkRelationshipEvidence needs originPolicy"))?;
-        let mut evidence = RelationshipEvidence {
-            assertions: Vec::new(),
-            transitions: Vec::new(),
-            existing: Vec::new(),
-        };
-        for key in &input.keys {
-            let from = pages.get(key.from_page_id)?.filter(|p| live(p));
-            let to = pages.get(key.to_page_id)?.filter(|p| live(p));
-            if let (Some(from), Some(_)) = (&from, &to) {
-                for link in links_of(read, key)? {
-                    let origin_id = link.origin_page_id.unwrap_or(link.from_page_id);
-                    let Some(origin) = pages.get(origin_id)? else {
-                        continue;
-                    };
-                    if !live(&origin) || origin.source_id != from.source_id {
-                        continue;
-                    }
-                    evidence.assertions.push(AssertionRow {
-                        from_page_id: key.from_page_id,
-                        to_page_id: key.to_page_id,
-                        link_type: key.link_type.clone(),
-                        origin_id,
-                        tense: link
-                            .assertion_tense
-                            .clone()
-                            .unwrap_or_else(|| "present".to_string()),
-                        created_at: iso_ms(link.created_at_us),
-                        source_id: from.source_id.clone(),
-                        origin_public: !page_hidden(read, &origin, policy)?,
-                    });
-                }
-                for (_, t) in transitions_of(read, key)? {
-                    let origin_public = match t.origin_page_id {
-                        None => true,
-                        Some(id) => match pages.get(id)? {
-                            Some(o) if live(&o) && o.source_id == from.source_id => {
-                                !page_hidden(read, &o, policy)?
-                            }
-                            _ => continue,
-                        },
-                    };
-                    evidence.transitions.push(TransitionRow {
-                        from_page_id: key.from_page_id,
-                        to_page_id: key.to_page_id,
-                        link_type: key.link_type.clone(),
-                        origin_id: t.origin_page_id,
-                        kind: t.kind,
-                        occurred_on: t.occurred_on,
-                        producer: t.producer,
-                        created_at: iso_ms(t.created_at_us),
-                        source_id: from.source_id.clone(),
-                        origin_public,
-                    });
-                }
-            }
-            for (_, r) in relationships_of(read, key)? {
-                evidence.existing.push(ExistingRow {
-                    from_page_id: r.from_page_id,
-                    to_page_id: r.to_page_id,
-                    link_type: r.link_type,
-                    scope: r.scope,
-                    recorded_at: iso_ms(r.recorded_at_us),
-                    retired_at: r.retired_at_us.map(iso_ms),
-                    evidence_hash: r.evidence_hash,
-                });
-            }
-        }
-        Ok(evidence)
+        read_evidence(&*read, input)
     }
 
-    /// `writeLinkRelationshipState`: upserts and removes state rows. Returns `changed` plus the
-    /// number of rows removed.
+    /// `writeLinkRelationshipState`: upserts and removes state in one transaction.
     pub fn write_link_relationship_state(&self, input: &StateWrite) -> Result<u64> {
-        for row in &input.upserts {
-            check_upsert(row)?;
-        }
-        let now = self.env.now_micros();
-        self.write(|tx| {
-            for row in &input.upserts {
-                let key = RelationshipKey::new(row.from_page_id, row.to_page_id, &row.link_type);
-                let source = key_source(&*tx, key.from_page_id)?.ok_or_else(|| {
-                    StoreError::new(
-                        CONSTRAINT_VIOLATION,
-                        "link_relationships_from_page_id_fkey: the from page does not exist",
-                    )
-                })?;
-                if read_page_by_id(&*tx, key.to_page_id)?.is_none() {
-                    return Err(StoreError::new(
-                        CONSTRAINT_VIOLATION,
-                        "link_relationships_to_page_id_fkey: the to page does not exist",
-                    ));
-                }
-                let mut row_key = pair_prefix(&source, RELATIONSHIP, &key);
-                row_key.extend_from_slice(row.scope.as_bytes());
-                let recorded = parse_time("recorded_at", &row.recorded_at)?;
-                let prior: Option<RelationshipRecord> = crate::get_json(&*tx, &row_key)?;
-                let record = RelationshipRecord {
-                    from_page_id: row.from_page_id,
-                    to_page_id: row.to_page_id,
-                    link_type: row.link_type.clone(),
-                    scope: row.scope.clone(),
-                    source_id: row.source_id.clone(),
-                    semantics: row.semantics.clone(),
-                    valid_ranges: canonical_multirange(&row.valid_ranges)?,
-                    status_now: row.status_now.clone(),
-                    first_start: row.first_start.clone(),
-                    last_start: row.last_start.clone(),
-                    last_end: row.last_end.clone(),
-                    undated_present: row.undated_present,
-                    undated_past: row.undated_past,
-                    disputed: row.disputed,
-                    recorded_at_us: prior
-                        .as_ref()
-                        .map_or(recorded, |p| p.recorded_at_us.min(recorded)),
-                    retired_at_us: row
-                        .retired_at
-                        .as_deref()
-                        .map(|t| parse_time("retired_at", t))
-                        .transpose()?,
-                    evidence_hash: row.evidence_hash.clone(),
-                    refreshed_at_us: now,
-                };
-                put_json(tx, &row_key, &record)?;
-            }
-            let mut removed = 0;
-            for row in &input.removals {
-                let key = RelationshipKey::new(row.from_page_id, row.to_page_id, &row.link_type);
-                let Some(source) = key_source(&*tx, key.from_page_id)? else {
-                    continue;
-                };
-                let mut row_key = pair_prefix(&source, RELATIONSHIP, &key);
-                row_key.extend_from_slice(row.scope.as_bytes());
-                if tx.get(&row_key)?.is_some() {
-                    tx.delete(&row_key)?;
-                    removed += 1;
-                }
-            }
-            Ok(input.changed + removed)
-        })
+        self.write(|tx| write_state(tx, input, self.env.now_micros()))
     }
 
     /// `linkRelationshipKeysForPages`: keys with any evidence touching the pages.
@@ -2035,6 +2059,9 @@ impl Store {
                 continue;
             };
             for link in out_links(read, from.id)? {
+                if link.touches_marked_page(read)? {
+                    continue;
+                }
                 let Some(to) = pages.get(link.to_page_id)?.filter(|p| live(p)) else {
                     continue;
                 };
@@ -2061,7 +2088,11 @@ impl Store {
                         let counts = match t.origin_page_id {
                             None => true,
                             Some(id) => match pages.get(id)? {
-                                Some(o) if live(&o) && o.source_id == from.source_id => {
+                                Some(o)
+                                    if live(&o)
+                                        && o.source_id == from.source_id
+                                        && !page_marked(read, id)? =>
+                                {
                                     match &input.exclude_private {
                                         Some(policy) => !page_hidden(read, &o, policy)?,
                                         None => true,
@@ -2217,11 +2248,21 @@ impl Store {
     pub fn list_page_status_by_ref(&self, input: &PageStatusInput) -> Result<Vec<PageStatusRow>> {
         let read = self.read()?;
         let read = &*read;
+        let mut refs: Vec<_> = input.refs.iter().collect();
+        refs.sort_by(|a, b| {
+            a.source_id
+                .as_bytes()
+                .cmp(b.source_id.as_bytes())
+                .then(a.slug.as_bytes().cmp(b.slug.as_bytes()))
+        });
         let mut out = Vec::new();
-        for r in input.refs.iter().collect::<BTreeSet<_>>() {
+        for r in refs {
             let Some(page) = live_page(read, &r.source_id, &r.slug)? else {
                 continue;
             };
+            if page_marked(read, page.id)? {
+                continue;
+            }
             let Some(status) = page.frontmatter.get("status") else {
                 continue;
             };
@@ -2258,12 +2299,17 @@ impl Store {
             let Some(page) = pages.get(*id)? else {
                 continue;
             };
+            if page_marked(read, page.id)? {
+                continue;
+            }
             status.push(IdStatusRow {
                 id: *id,
                 status: status_value(&page),
             });
             for link in out_links(read, *id)? {
-                if link.link_type != "amends" && link.link_type != "supersedes" {
+                if (link.link_type != "amends" && link.link_type != "supersedes")
+                    || link.touches_marked_page(read)?
+                {
                     continue;
                 }
                 let Some(target) = pages.get(link.to_page_id)?.filter(|p| live(p)) else {
@@ -2310,9 +2356,12 @@ impl Store {
             &[("sourceId", source_id), ("slug", slug)],
         )?;
         let read = self.read()?;
-        Ok(read_page(&*read, source_id, slug)?
-            .filter(|page| page.deleted_at_us.is_none())
-            .map(|page| iso(page.effective_date_us.unwrap_or(page.updated_at_us))))
+        let Some(page) = live_page(&*read, source_id, slug)? else {
+            return Ok(None);
+        };
+        Ok(Some(iso(page
+            .effective_date_us
+            .unwrap_or(page.updated_at_us))))
     }
 
     /// `readReferrerPageDetails`: the title, bounded body, date source, trust fields, flag and
@@ -2330,6 +2379,9 @@ impl Store {
             let Some(page) = read_page_by_id(read, id)? else {
                 continue;
             };
+            if page_marked(read, page.id)? {
+                continue;
+            }
             let body = match page.compiled_truth.as_deref() {
                 Some(text) => Some(text.to_string()),
                 None => crate::page_body::truth_lead(read, page.id)?,
@@ -2346,7 +2398,7 @@ impl Store {
                 trust_tier: tier.as_str().to_owned(),
                 write_origin: page.write_origin.clone(),
                 flagged: crate::trust::activation_suppressed(read, "pages", page.id, tier)?,
-                frontmatter: Value::Object(page.frontmatter.clone()),
+                frontmatter: Value::Object((*page.frontmatter).clone()),
                 title: page.title,
             });
         }
@@ -2492,7 +2544,9 @@ impl Store {
             {
                 continue;
             }
-            out.push(source_id.clone());
+            if !page_marked(read, page.id)? {
+                out.push(source_id.clone());
+            }
         }
         Ok(out)
     }
@@ -2654,7 +2708,9 @@ impl Store {
         let ids: BTreeSet<u64> = input.ids.iter().copied().collect();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(page) = read_page_by_id(read, id)? {
+            if let Some(page) = read_page_by_id(read, id)?
+                && !page_marked(read, page.id)?
+            {
                 out.push(ReferrerRecordPageRow {
                     id: page.id,
                     date_source: date_source(&page),
@@ -2682,7 +2738,7 @@ impl Store {
         let mut pages = Pages::new(read);
         let mut found: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
         for link in in_links(read, page_id)? {
-            if link.link_type != "amends" {
+            if link.link_type != "amends" || link.touches_marked_page(read)? {
                 continue;
             }
             let Some(from) = pages.get(link.from_page_id)?.filter(|p| live(p)) else {
@@ -2730,6 +2786,46 @@ impl Store {
         Ok(SearchVectorCounts {
             pages: all_pages(read)?.len() as u64,
             chunks: crate::chunks::read_stats(read)?.chunks,
+        })
+    }
+
+    /// The rows a search-vector backfill sees in `(cursor, end]`, capped like
+    /// the SQL keyset UPDATE. `target` is `pages` or `chunks`.
+    pub fn search_vector_backfill_batch(
+        &self,
+        target: &str,
+        cursor: u64,
+        end: u64,
+    ) -> Result<SearchVectorBackfillBatch> {
+        const BATCH_SIZE: usize = 5_000;
+        let read = self.read()?;
+        let pages = all_pages(&*read)?;
+        let mut ids = Vec::new();
+        match target {
+            "pages" => ids.extend(pages.iter().map(|page| page.id)),
+            "chunks" => {
+                for page in &pages {
+                    ids.extend(
+                        crate::chunks::read_chunks(&*read, page.id)?
+                            .into_iter()
+                            .map(|chunk| chunk.id),
+                    );
+                }
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "search-vector target must be pages or chunks, got {target}"
+                )));
+            }
+        }
+        let hi = ids.iter().copied().max().unwrap_or(0);
+        ids.retain(|id| *id > cursor && *id <= end);
+        ids.sort_unstable();
+        ids.truncate(BATCH_SIZE);
+        Ok(SearchVectorBackfillBatch {
+            hi,
+            n: ids.len() as u64,
+            last: ids.last().copied().unwrap_or(0),
         })
     }
 

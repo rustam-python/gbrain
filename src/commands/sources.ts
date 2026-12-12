@@ -34,6 +34,7 @@
  */
 
 import { writeFileSync, unlinkSync, existsSync } from 'fs';
+import { ensureLocalGitExclude } from '../cli/local-git-exclude.ts';
 import { join } from 'path';
 import { createHash } from 'crypto';
 import type { BrainEngine } from '../core/engine.ts';
@@ -81,6 +82,7 @@ import { isSyncStrategy } from '../core/sync.ts';
 import { pullStrategyOf } from '../core/git-remote.ts';
 import { isValidSourceId } from '../core/source-id.ts';
 import { opError } from '../core/ops/contract.ts';
+import { requireLegacyPart5Sql } from '../core/legacy-part5-surface.ts';
 
 // ── Validation ──────────────────────────────────────────────
 
@@ -148,11 +150,11 @@ async function countPages(engine: BrainEngine, sourceId: string): Promise<number
 
 async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
   const apiKind = args.includes('--kind') ? args[args.indexOf('--kind') + 1] : undefined;
-  if (args[0] && (apiKind === 'meetings' || apiKind === 'slack' || apiKind === 'imessage' || apiKind === 'apple-contacts')) return (await import('./sources-add-api.ts')).runApiSourceAdd(engine, args);
+  if (args[0] && (apiKind === 'meetings' || apiKind === 'slack' || apiKind === 'imessage' || apiKind === 'apple-contacts' || apiKind === 'published-works')) return (await import('./sources-add-api.ts')).runApiSourceAdd(engine, args);
   const id = args[0];
   if (!id) {
     console.error(
-      'Usage: gbrain sources add <id> [--path <path> | --url <https-url> | --kind github|google|meetings|slack|imessage|apple-contacts] ' +
+      'Usage: gbrain sources add <id> [--path <path> | --url <https-url> | --kind github|google|meetings|slack|imessage|apple-contacts|published-works] ' +
         '[--name <display>] [--federated|--no-federated] [--clone-dir <path>] [--force] [--json]\n' +
         '       github kind: [--token-env <env>] [--scope auto|repos] ' +
         '[--repos owner/name,...] [--dir <path>] ' +
@@ -163,7 +165,8 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
         '                    [--access gbrainio] [--gbrainio-command <path>]   (Gmail read through a gbrain.io terminal)\n' +
         '                    [--private-senders-file <path>]   (threads with these addresses or @domains become owner-only pages)\n' +
         '                    [--ingest-tiers | --no-ingest-tiers]   (sort Gmail threads into tiers before import; default on for gbrainio only)\n' +
-        '       apple-contacts kind: --helper-host <host> --token-file <0600 json> [--helper-port <port>] [--proxy socks5h://host:port] [--contacts-dir <dir>] [--record git|database] [--dir <path>]',
+        '       apple-contacts kind: --helper-host <host> --token-file <0600 json> [--helper-port <port>] [--proxy socks5h://host:port] [--contacts-dir <dir>] [--record git|database] [--dir <path>]\n' +
+        '       published-works kind: [--owner-slug <slug>] [--youtube-channel <X> | --youtube-playlist <X> | --podcast-feed <X> | --blog-feed <X>] [--ownership solo|shared|third_party] [--role host|author|guest] [--record git|database] [--dir <path>]',
     );
     process.exit(2);
   }
@@ -430,6 +433,17 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
     `  federated: ${fed}${fed ? ' — appears in cross-source default search' : ' — only searched when explicitly named via --source'}`,
   );
   const notices = await reportAddOutcome({ id, chosen: ghKind || gKind ? true : federated, federated: fed, path: finalRemoteUrl || ghKind || gKind ? null : created.local_path, json, say });
+  let duplicateImport: import('../core/duplicate-import-check.ts').PriorDirectoryImport[] = [];
+  if (force && created.local_path && !finalRemoteUrl && !ghKind && !gKind) {
+    try {
+      const dupMod = await import('../core/duplicate-import-check.ts');
+      duplicateImport = await dupMod.findPriorDirectoryImport(engine, created.local_path, id);
+      if (duplicateImport.length > 0) say(dupMod.formatDuplicateImportWarning(id, duplicateImport));
+    } catch (err) {
+      (await import('../core/engine-capability-refusal.ts')).rethrowCapabilityRefusal(err);
+      console.error(`[gbrain] Warning: could not check for prior duplicate imports: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   const next = !fed && federated === null ? await noGrantFloorNext(engine, id).catch(() => null) : null;
   if (next) say(`  next: ${next.command} — ${next.why}`);
   if (ghKind || gKind) {
@@ -465,7 +479,7 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
       console.error(`         Run \`gbrain sources harden ${id}\` to retry.`);
     }
   }
-  if (json) console.log(JSON.stringify({ id, name: created.name, local_path: created.local_path, remote_url: finalRemoteUrl ?? null, federated: fed, ...(next ? { next } : {}), ...(notices ? { notices } : {}) }));
+  if (json) console.log(JSON.stringify({ id, name: created.name, local_path: created.local_path, remote_url: finalRemoteUrl ?? null, federated: fed, ...(next ? { next } : {}), ...(notices ? { notices } : {}), ...(duplicateImport.length ? { duplicate_import: duplicateImport } : {}) }));
 }
 
 /**
@@ -878,7 +892,7 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
 // run; future fields may need bespoke prompts). The generic mutator is
 // filed as a v0.41+ TODO when 3+ writable fields exist.
 
-async function runSetCrMode(engine: BrainEngine, args: string[]): Promise<void> {
+export async function runSetCrMode(engine: BrainEngine, args: string[]): Promise<void> {
   const { isCRMode, CR_MODES } = await import('../core/types.ts');
   const id = args[0];
   const mode = args[1];
@@ -902,6 +916,7 @@ async function runSetCrMode(engine: BrainEngine, args: string[]): Promise<void> 
   // Modes "critical gap": pre-v0.40.3.0 there was no surface that wrote to
   // sources.contextual_retrieval_mode, so the silent-no-op via SQL UPDATE
   // matching 0 rows was the failure mode the gap warning called out.
+  requireLegacyPart5Sql(engine, 'setSourceContextualMode');
   const exists = await engine.executeRaw<{ id: string }>(
     `SELECT id FROM sources WHERE id = $1 LIMIT 1`,
     [id],
@@ -1096,12 +1111,12 @@ async function runRename(engine: BrainEngine, args: string[]): Promise<void> {
     console.error('Usage: gbrain sources rename <id> <new-display-name>');
     process.exit(2);
   }
-  const src = await fetchSource(engine, id);
+  const src = await engine.getSource(id);
   if (!src) {
     console.error(`Source "${id}" not found.`);
     process.exit(4);
   }
-  await engine.executeRaw(`UPDATE sources SET name = $1 WHERE id = $2`, [newName, id]);
+  await engine.renameSource(id, newName);
   console.log(`Renamed source "${id}" display: ${src.name} → ${newName} (id is immutable).`);
 }
 
@@ -1133,9 +1148,11 @@ function runAttach(args: string[]): void {
     process.exit(2);
   }
   validateSourceId(id);
-  const dotfile = join(process.cwd(), '.gbrain-source');
+  const cwd = process.cwd();
+  const dotfile = join(cwd, '.gbrain-source');
   writeFileSync(dotfile, id + '\n', 'utf8');
-  console.log(`Attached ${process.cwd()} to source "${id}" via .gbrain-source.`);
+  ensureLocalGitExclude(cwd, [dotfile]);
+  console.log(`Attached ${cwd} to source "${id}" via .gbrain-source.`);
   console.log(`Commands run from this directory (or any subdirectory) will default to this source.`);
 }
 
