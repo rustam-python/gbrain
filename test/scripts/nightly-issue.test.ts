@@ -236,9 +236,10 @@ describe('.github/nightly-known-red.tsv', () => {
  * entry names why a red run needs no nightly-red issue; watching it would start
  * a nightly-watch runner after every run.
  */
-const UNWATCHED_SCHEDULED: Record<string, string> = {
-  'Vorflux notify': 'a notifier, not a test scope: its 30-minute digest run shows red on its own, and the next run re-reads the window it missed',
-};
+// The fork deleted .github/workflows/vorflux-notify.yml (7ebada99c3 — no
+// VORFLUX_HOOK_URL here), so no exemption is left to make. Upstream still
+// carries a 'Vorflux notify' entry: keep this map empty when merging.
+const UNWATCHED_SCHEDULED: Record<string, string> = {};
 
 describe('nightly-watch coverage ratchet', () => {
   const dir = join(ROOT, '.github/workflows');
