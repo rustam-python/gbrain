@@ -281,26 +281,40 @@ describe('ADR-0001 consequence: enrichEntity merges the two spellings', () => {
     // this surface, and silently missing from tryAliasExact.
     const stub = await enrichEntity(engine, mention('Игорь Волков', 'person'), { trusted: false });
 
+    // A consumer left running by an earlier test polls the same write_requests
+    // table through the same datastore and would publish this row before the
+    // injection below fires, so the failure would never reach the code under
+    // test. Only this test's failing consumer may be alive during the injection.
+    await disposePersistenceConsumer(engine);
+
     // Fails once: the page door's writer keeps the engine it first saw, so a failure that never
     // stopped would also fail the retry below.
     let tripped = false;
     const failing = failingEngine((key) => key === 'setPageAliases' && !tripped && (tripped = true));
 
-    await expect(
-      extraction_review.handler({ ...reviewCtx(), engine: failing }, { action: 'promote', slugs: [stub.slug] }),
-    ).rejects.toThrow();
+    try {
+      await expect(
+        extraction_review.handler({ ...reviewCtx(), engine: failing }, { action: 'promote', slugs: [stub.slug] }),
+      ).rejects.toThrow();
 
-    // Still quarantined => the same command fixes it.
-    const mid = await engine.getPage(stub.slug);
-    expect(isUnverifiedExtraction(mid!.frontmatter)).toBe(true);
+      // Still quarantined => the same command fixes it.
+      const mid = await engine.getPage(stub.slug);
+      expect(isUnverifiedExtraction(mid!.frontmatter)).toBe(true);
 
-    const out = (await extraction_review.handler(reviewCtx(), {
-      action: 'promote', slugs: [stub.slug],
-    })) as { results: Array<{ slug: string; status: string }> };
-    expect(out.results).toEqual([{ slug: stub.slug, status: 'promoted' }]);
-    const hits = (await engine.resolveAliases([normalizeAlias('Игорь Волков')], { sourceId: 'default' }))
-      .get(normalizeAlias('Игорь Волков')) ?? [];
-    expect(hits.map((h) => h.slug)).toContain(stub.slug);
+      const out = (await extraction_review.handler(reviewCtx(), {
+        action: 'promote', slugs: [stub.slug],
+      })) as { results: Array<{ slug: string; status: string }> };
+      expect(out.results).toEqual([{ slug: stub.slug, status: 'promoted' }]);
+      const hits = (await engine.resolveAliases([normalizeAlias('Игорь Волков')], { sourceId: 'default' }))
+        .get(normalizeAlias('Игорь Волков')) ?? [];
+      expect(hits.map((h) => h.slug)).toContain(stub.slug);
+    } finally {
+      // Disarm and dispose even when an assertion above throws: a leaked
+      // failing consumer keeps polling the same write_requests table and fires
+      // its injection into a later test's promote.
+      tripped = true;
+      await disposePersistenceConsumer(failing);
+    }
   });
 
   test('a failed status flip does not leak an unverified name into the shared index', async () => {
@@ -313,20 +327,38 @@ describe('ADR-0001 consequence: enrichEntity merges the two spellings', () => {
 
     const stub = await enrichEntity(engine, mention('Сергей Новиков', 'person'), { trusted: false });
 
-    const failing = failingEngine((key, sql) => key === 'executeRaw' && /UPDATE\s+pages/i.test(sql ?? ''));
+    // Same isolation as the test above: a consumer left running by an earlier
+    // test would publish this row before the injected failure can fire.
+    await disposePersistenceConsumer(engine);
 
-    await expect(
-      extraction_review.handler({ ...reviewCtx(), engine: failing }, { action: 'promote', slugs: [stub.slug] }),
-    ).rejects.toThrow();
+    // The status flip is the promotion's head write: the edit_page carries the
+    // verified status and the new aliases in one page write, and the door
+    // applies it through putPage inside the publication transaction. Failing
+    // putPage fails the flip with the alias projection still uncommitted — the
+    // mirror of the test above. Disarmed before the disposal below so no stop
+    // path can trip the injection inside finally and mask the assertions.
+    let armed = true;
+    const failing = failingEngine((key) => armed && key === 'putPage');
 
-    const after = await engine.getPage(stub.slug);
-    expect(isUnverifiedExtraction(after!.frontmatter)).toBe(true);
+    try {
+      await expect(
+        extraction_review.handler({ ...reviewCtx(), engine: failing }, { action: 'promote', slugs: [stub.slug] }),
+      ).rejects.toThrow();
 
-    // The load-bearing assertion: still quarantined => still silent.
-    const leaked = (await engine.resolveAliases([normalizeAlias('Сергей Новиков')], { sourceId: 'default' }))
-      .get(normalizeAlias('Сергей Новиков')) ?? [];
-    expect(leaked).toHaveLength(0);
-    await disposePersistenceConsumer(failing);
+      const after = await engine.getPage(stub.slug);
+      expect(isUnverifiedExtraction(after!.frontmatter)).toBe(true);
+
+      // The load-bearing assertion: still quarantined => still silent.
+      const leaked = (await engine.resolveAliases([normalizeAlias('Сергей Новиков')], { sourceId: 'default' }))
+        .get(normalizeAlias('Сергей Новиков')) ?? [];
+      expect(leaked).toHaveLength(0);
+    } finally {
+      // Dispose even when an assertion above throws: a leaked failing consumer
+      // keeps polling the same write_requests table and fires its injection
+      // into the next test's promote.
+      armed = false;
+      await disposePersistenceConsumer(failing);
+    }
   });
 
   test('promotion does not clobber aliases the owner already declared', async () => {
