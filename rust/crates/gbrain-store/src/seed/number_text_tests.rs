@@ -370,6 +370,7 @@ fn a_duplicate_lookup_matches_the_kept_id() {
                 hash: "no-such-hash".into(),
                 frontmatter_id: Some("1.50".into()),
                 exclude_slug: None,
+                exclude_slugs: None,
             },
         )
         .unwrap();
