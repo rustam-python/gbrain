@@ -181,7 +181,7 @@ export interface GBrainConfig {
    * server CEILING (D2): per-client row surfaces can narrow below it but
    * never widen past it.
    */
-  mcp_surface?: 'verbs' | 'starter' | 'full';
+  mcp_surface?: 'verbs' | 'core' | 'starter' | 'full';
   /**
    * MEMORY_VERBS v1 [D6C]: ISO timestamp stamped by `gbrain init` so
    * `gbrain protocol stats` can derive real TTHW (install → first verb call).
@@ -363,6 +363,8 @@ export interface GBrainConfig {
    * the other reflex knobs; the incident lever is the env var.
    */
   retrieval_reflex_volunteer?: boolean;
+  /** OpenClaw D1 context folding + unfold(id) (GST-5100, default on; file-plane / env GBRAIN_CONTEXT_FOLDING / pluginConfig). */
+  context_folding?: boolean | { enabled?: boolean; target_ratio?: number; keep_steps?: number; min_chars?: number; unfold_cap?: number; dir?: string };
   embedding_image_ocr?: boolean;
   embedding_image_ocr_model?: string;
 
@@ -535,7 +537,7 @@ export interface GBrainConfig {
      */
     instructions?: string;
     /** I1: the profile `gbrain setup` registers per harness (full, or starter listing verbs); unset = shipped default (core/mcp-registration.ts). */
-    default_surface_claude_code?: 'full' | 'starter'; default_surface_codex?: 'full' | 'starter'; default_surface_hermes?: 'full' | 'starter';
+    default_surface_claude_code?: 'core' | 'starter' | 'full'; default_surface_codex?: 'core' | 'starter' | 'full'; default_surface_hermes?: 'core' | 'starter' | 'full';
     /**
      * Gate for `list_skills` / `get_skill` over a REMOTE transport. Runtime
      * default is OFF (absent key → OFF) so an upgrade never silently grants
@@ -581,9 +583,9 @@ export interface GBrainConfig {
      * plane (`gbrain config set mcp.default_surface_dcr starter`) wins
      * over this file slot. Always bounded by the server ceiling (D2).
      */
-    default_surface_dcr?: 'verbs' | 'starter' | 'full';
+    default_surface_dcr?: 'verbs' | 'core' | 'starter' | 'full';
     /** Tools listed to agents (callable set unchanged; request_tools reaches the rest). Dual-plane, DB > file. */
-    advertised_surface?: 'verbs' | 'starter' | 'full';
+    advertised_surface?: 'verbs' | 'core' | 'starter' | 'full';
     /** Search/query row shape for remote MCP callers: 'lean' (default) | 'full'. Dual-plane, DB > file. */
     result_rows?: 'lean' | 'full';
     /** Stdio `request_tools {surface}` widens the session's tool surface (default true). Dual-plane, DB > file. */

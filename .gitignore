@@ -75,3 +75,8 @@ graphify-out/
 # regenerated on demand and neither is ever committed.
 .codegraph/
 .gbrain/
+
+# GSD planning workspace and gbrain bootstrap backups — local, per-clone,
+# regenerated on demand; never committed.
+.planning/
+.gbrain-bootstrap-backups/
