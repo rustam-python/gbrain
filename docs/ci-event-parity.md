@@ -429,8 +429,9 @@ only; the root lockfile has none. OSV-Scanner reads the file for that lockfile
 and stops ignoring an entry after its `ignoreUntil` date, and
 `scripts/ci-dependency-audit.sh` passes each id to the admin `bun audit` until
 that date, then reports `audit_ignore_expired`, which blocks like an advisory.
-Current entry: GHSA-fc5q-39xc-vjpf (picomatch, a build-time dependency of the
-admin UI's bundler, with no fixed version), until 2026-12-17.
+No current entries: the GHSA-fc5q-39xc-vjpf (picomatch) ignore expired
+2026-12-17 unused - admin/bun.lock resolves picomatch 4.0.4, which OSV does
+not flag - and was removed 2026-12-18.
 
 ## Crash robot ceilings
 
