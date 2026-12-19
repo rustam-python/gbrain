@@ -30,12 +30,15 @@ import { defaultWeightsPath } from '../sharding.ts';
 import {
   DEFAULT_ITERATIONS, RACE_HUNT_DOCS, STRESS_DOCS, allTestFiles, changedFiles, expandHelper, iterationEstimateMs,
   loadWeights, stressNeedsAddon, mineStressIterations, notStressedReason, STRESS_ITERATION_WEIGHTS, parseFileList, planShards, profileFor, redact, reproduceLine, validRef,
-  type HelperExpansion, type NotStressed, type ProfileName, type Shard, type Weights,
+  type FallbackFloors, type HelperExpansion, type NotStressed, type ProfileName, type Shard, type Weights,
 } from './plan.ts';
 
 const ROOT = resolve(import.meta.dir, '..', '..');
 export const GATE_SHARD_BUDGET_MS = 12 * 60_000;
 export const GATE_UNMEASURED_QUANTILE = 0.95;
+/** Conservative floors when a fork's stale CI cache lacks an unmeasured heavy arms or slow suite. */
+export const GATE_UNMEASURED_ARM_FLOOR_MS = 200_000;
+export const GATE_UNMEASURED_SLOW_FLOOR_MS = 300_000;
 /** Cap per-shard iterations for slow PR stress files so stale master weights cannot push one shard past stress.yml's 35m cap. */
 export const GATE_MAX_CHUNK_ITERATIONS = 3;
 export const GATE_SPLIT_MIN_FILE_MS = 3 * 60_000;
@@ -71,7 +74,7 @@ function liveKeyOnly(root: string): Set<string> {
   return new Set(existsSync(path) ? readFileSync(path, 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')) : []);
 }
 
-function classify(root: string, files: string[], weights: Weights, unmeasured = 0.75): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number; addon: boolean; maxIterations?: number }>; notStressed: NotStressed[] } {
+function classify(root: string, files: string[], weights: Weights, unmeasured = 0.75, floors?: FallbackFloors): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number; addon: boolean; maxIterations?: number }>; notStressed: NotStressed[] } {
   const live = liveKeyOnly(root);
   const stress: Array<PlanFile & { perIterationMs: number; setupMs: number; addon: boolean; maxIterations?: number }> = [];
   const notStressed: NotStressed[] = [];
@@ -80,7 +83,7 @@ function classify(root: string, files: string[], weights: Weights, unmeasured = 
     const reason = notStressedReason(file, live);
     if (reason) { notStressed.push({ file, reason }); continue; }
     const profile = profileFor(file, { armed: armMode(root, file).armed, postgres: true });
-    const perIterationMs = iterationEstimateMs(file, profile.name, weights, unmeasured);
+    const perIterationMs = iterationEstimateMs(file, profile.name, weights, unmeasured, floors);
     stress.push({ file, profile: profile.name, iterations: DEFAULT_ITERATIONS, estimateMs: 0, perIterationMs, setupMs: profile.prereq ? 180_000 : 0, addon: stressNeedsAddon(file),
       maxIterations: file === 'test/shadow-seed-pieces.test.ts' ? 5 : undefined });
   }
@@ -124,7 +127,10 @@ export function planGate(root: string, input: GatePlanInput, weights = loadWeigh
     return emptyPlan('gate', 'not a PR event');
   }
   files = withWrappers(root, files);
-  const { stress, notStressed } = classify(root, files, weights, GATE_UNMEASURED_QUANTILE);
+  const { stress, notStressed } = classify(root, files, weights, GATE_UNMEASURED_QUANTILE, {
+    armsMs: GATE_UNMEASURED_ARM_FLOOR_MS,
+    slowMs: GATE_UNMEASURED_SLOW_FLOOR_MS,
+  });
   let budgetMs = GATE_SHARD_BUDGET_MS;
   let shards = planShards(stress, DEFAULT_ITERATIONS, GATE_SHARD_BUDGET_MS);
   if (shards.length <= GATE_MAX_SHARDS) {

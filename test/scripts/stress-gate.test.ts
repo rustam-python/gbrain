@@ -94,6 +94,29 @@ describe('gate plan', () => {
     expect(why).toContain('would let the rest land untested');
   });
 
+  test('gate planning floors unmeasured heavy arms and slow files against a stale fork cache', () => {
+    const armBody = "for (const b of testBackends()) describe(b, () => { test('x', () => {}); });\n";
+    const { root, base } = repo({
+      'test/postgres-unit-arms.txt': 'test/heavy-arm.test.ts\n',
+      'test/heavy-arm.test.ts': armBody,
+      'test/entity-card-perf.slow.test.ts': "test('slow', () => {});\n",
+    });
+    const head = commit(root, {
+      'test/heavy-arm.test.ts': armBody.replace("'x'", "'y'"),
+      'test/entity-card-perf.slow.test.ts': "test('slow2', () => {});\n",
+    });
+    const plan = isPlan(planGate(root, { event: 'pull_request', baseSha: base, headSha: head }, {
+      unit: new Map(), serialSeconds: new Map(), e2e: new Map(), arms: new Map(),
+    }));
+    expect(plan.files.find(f => f.file === 'test/heavy-arm.test.ts')).toMatchObject({
+      profile: 'postgres-arm', estimateMs: 10 * (200_000 + 3000),
+    });
+    expect(plan.files.find(f => f.file === 'test/entity-card-perf.slow.test.ts')).toMatchObject({
+      profile: 'slow', estimateMs: 10 * (300_000 + 3000),
+    });
+    expect(plan.shards.every(s => s.items.every(i => i.count <= 3))).toBe(true);
+  });
+
   test('a missing merge base fails the plan with the fetch next step', () => {
     const { root } = repo({ 'test/a.test.ts': '' });
     const result = planGate(root, { event: 'merge_group', baseSha: 'f'.repeat(40), headSha: 'HEAD' }, weights());

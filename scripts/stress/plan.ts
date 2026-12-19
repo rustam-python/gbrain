@@ -396,7 +396,9 @@ export function mineStressIterations(logs: string[]): Map<string, number> {
  * Measured milliseconds for one iteration of `file` in `profile`: a measured stress iteration first, else the lane's
  * weight, else the lane's `unmeasured` quantile (p75 unless the caller asks for a more conservative one).
  */
-export function iterationEstimateMs(file: string, profile: ProfileName, w: Weights, unmeasured = 0.75): number {
+export interface FallbackFloors { armsMs?: number; slowMs?: number }
+
+export function iterationEstimateMs(file: string, profile: ProfileName, w: Weights, unmeasured = 0.75, floors?: FallbackFloors): number {
   if (stressNeedsAddon(file)) {
     // Split E2E suites retain the 180-second file bound. Reserve that bound until measured separately.
     const floor = ADDON_ITERATION_FLOORS[file] ?? (file.startsWith('test/e2e/shadow-write-compare') ? 180_000 : 0);
@@ -406,10 +408,10 @@ export function iterationEstimateMs(file: string, profile: ProfileName, w: Weigh
   const stressed = w.stress?.get(file);
   if (stressed !== undefined) return stressed;
   switch (profile) {
-    case 'postgres-arm': return w.arms.get(file) ?? quantile([...w.arms.values()], unmeasured);
+    case 'postgres-arm': return w.arms.get(file) ?? Math.max(quantile([...w.arms.values()], unmeasured), floors?.armsMs ?? 0);
     case 'e2e': return w.e2e.get(file) ?? quantile([...w.e2e.values()], unmeasured);
     case 'serial': return (w.serialSeconds.get(file) ?? quantile([...w.serialSeconds.values()], unmeasured, 30)) * 1000;
-    case 'slow': return w.unit.get(file) ?? 120_000;
+    case 'slow': return w.unit.get(file) ?? Math.max(SPECIAL_FILES[file]?.timeoutMs ?? 120_000, floors?.slowMs ?? 0);
     default: return w.unit.get(file) ?? quantile([...w.unit.values()], unmeasured);
   }
 }
