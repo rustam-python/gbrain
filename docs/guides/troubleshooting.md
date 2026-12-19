@@ -202,7 +202,7 @@ Turning the `preparation_deadlines` switch off (`gbrain config set persistence.p
 
 `bootstrap_push_health` and `gbrain bootstrap status` report only the push record of the workspace named by this machine's bootstrap receipt; another workspace's stale or failed push is listed as such (a warn naming that workspace), never as this workspace's state. `reranker_health` auth warnings are audit-log history (`details.live_probe_performed: false`), not a live check of the key. These warns can appear while every other check reads green; each one names a check that did not run.
 
-<a id="git-convergence"></a>**`gbrain doctor` warns or fails `git_convergence`, or `bootstrap_push_health` warns that a workspace is ahead?** A Git checkout the brain syncs from (a source's `local_path` or `sync.repo_path`) has commits its upstream does not have, or uncommitted changes, so the system of record on the remote is behind the brain (#5063). Commits not on the upstream warn after 6 hours and fail after 24; uncommitted changes older than 6 hours warn. Doctor compares with the local `@{u}` ref and never fetches, so it is only as fresh as the last fetch; checkouts without an upstream and connector sources are skipped. Commit and push the checkout (`gbrain sources push --path <root>` for a bootstrap workspace; otherwise commit your files with `gbrain git commit-push -m "<msg>" -- <paths>` and publish waiting commits with `gbrain git commit-push --push-only`, see [shared-checkout git](shared-checkout-git.md#outcomes)). `bootstrap_push_health` no longer reports `ok` on a recent successful push while the workspace still has commits not on origin.
+<a id="git-convergence"></a>**`gbrain doctor` warns or fails `git_convergence`, or `bootstrap_push_health` warns that a workspace is ahead?** A Git checkout the brain syncs from (a source's `local_path` or `sync.repo_path`) has commits its upstream does not have, or uncommitted changes, so the system of record on the remote is behind the brain (#5063). Commits not on the upstream warn after 6 hours and fail after 24; uncommitted changes older than 6 hours warn. It also warns immediately when a registered checkout has Git sparse-checkout enabled (`sparse_checkout: true`), has disk-present files hidden by `skip-worktree` or lying outside the sparse-checkout cone (`skip_worktree_dirty`), or has a recent unsettled failure in `${GBRAIN_HOME:-$HOME}/.gbrain/brain-push.log` (`push_log_failure`, within 7 days for non-managed checkouts or any unresolved `integrate_conflict`). Doctor compares with the local `@{u}` ref and never fetches, so it is only as fresh as the last fetch; checkouts without an upstream and connector sources are skipped. Commit and push the checkout (`gbrain sources push --path <root>` for a bootstrap workspace; otherwise commit your files with `gbrain git commit-push -m "<msg>" -- <paths>` and publish waiting commits with `gbrain git commit-push --push-only`, see [shared-checkout git](shared-checkout-git.md#outcomes)). `bootstrap_push_health` no longer reports `ok` on a recent successful push while the workspace still has commits not on origin.
 
 <a id="tracked-ownership-marker"></a>**`gbrain doctor` warns `tracked_ownership_marker`, or `gbrain sources push` / `bootstrap verify` refuses a `.gbrain-owner*.json` or `.gbrain-bootstrap.lock/` path?** An ownership marker (`.gbrain-owner.json`, the `.gbrain-owner-<hash>.json` reservation beside a root, a `.gbrain-owner.json.<uuid>.tmp` staging file) or the bootstrap lock directory was committed to a source checkout (#5186). These files are this machine's claim on the checkout, never brain content, and must not reach a remote. Since this fix gbrain appends their patterns to the checkout's `.git/info/exclude` whenever it stamps or adopts a root, the bootstrap `.gitignore` template lists them, and the push deny list refuses a tracked one while an untracked one is excluded from the commit (`excludedUntracked`). None of that un-tracks a file already in the index: run the `git -C <root> rm --cached <paths>` the check prints (the files stay on disk, gbrain keeps reading them), commit, push, then `gbrain doctor --only tracked_ownership_marker --json`. A root stamped before this fix gains the exclude rule on its next stamp or transfer; until then the deny list is the backstop, and `bootstrap verify`'s `deny_globs` treats a merely-on-disk marker as fine. If a marker already reached a remote, rotate it the same way you would any published credential: the token alone is not remote authority (the reservation that proves ownership lives outside the root), but treat the history as exposed.
 
@@ -648,7 +648,9 @@ writes one counter row (`search.keyword_timeout_stats`: timeouts, skips counted
 since the previous timeout, last timeout time), never one per search, and
 `gbrain doctor --only keyword_plan --json` reports it under
 `details.negative_cache`. Postgres only: PGLite has no keyword statement
-timeout.
+timeout. For post-upgrade search-outcome telemetry, per-1,000 comparable-search
+cancellation normalization, and independent workaround-retirement gates, see
+[Pooled Postgres Operations](pooled-postgres-operations.md).
 
 ## Keyword search times out on a small Postgres brain
 
@@ -1234,3 +1236,20 @@ names any function whose pinned path still lacks it.
   the body, so the next boot's `CREATE OR REPLACE` still succeeds.
 
 Verify with `gbrain doctor --only function_search_path --json`.
+
+## Unsafe mount path boundary
+
+<a id="mount-path-boundary"></a>
+
+A mount registered in `~/.gbrain/mounts.json` captures every command run inside its `path` or below it. If a mount points at `$HOME`, `~/.gbrain` (or `$GBRAIN_HOME/.gbrain`), the filesystem root `/`, or an ancestor of `$HOME`, GBrain refuses new registrations (`gbrain mounts add`) and blocks ambient directory routing for any pre-existing entry so personal commands and conversation archiving cannot route into a mounted brain.
+
+Recovery never moves or deletes files, pages, or databases automatically:
+
+1. Inspect your registered mounts (affected entries show an unsafe-path warning): `gbrain mounts list`
+2. Check doctor status without opening a database: `gbrain doctor --only mount_path_boundary --json`
+3. Remove the unsafe registration (leaves all databases and files on disk untouched): `gbrain mounts remove <id>`
+4. If `gbrain doctor` also flags a home-level `.gbrain-mount` file, remove it (`rm ~/.gbrain-mount`).
+5. Re-add the mount pointing at a dedicated project or team repository directory (for example `~/work/<id>`): `gbrain mounts add <id> --path ~/work/<id> --engine ...`
+6. If you previously installed scheduled host upkeep, refresh the wrapper so it pins `--brain host`: `gbrain maintain --schedule --yes`
+
+While recovering, explicit `--brain host` or `--brain <id>` flags continue to work. Verify with `gbrain doctor --only mount_path_boundary --json`.

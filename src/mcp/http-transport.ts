@@ -31,7 +31,7 @@ import { createSkillResources } from './skill-resources.ts';
 import { CAPABILITIES_URI } from './capabilities.ts';
 import { resolveAuthCapabilities } from '../core/harness/capabilities.ts';
 import type { BrainEngine } from '../core/engine.ts';
-import { buildToolDefs } from './tool-defs.ts';
+import { buildVisibleToolDefs } from './tool-defs.ts';
 import { MCP_SERVER_DESCRIPTION, readInstructionContent, resolveMcpInstructions } from './instructions.ts';
 import { httpInstructionTools } from './initialize-context.ts';
 import { ambientOptsFrom, writebackCaller } from '../core/facts/writeback-config.ts';
@@ -53,7 +53,8 @@ import { audienceRefusal, dispatchToolCall, hotMemoryOffIn, hotMemoryOnIn, inclu
 import { GBRAIN_CLIENT_HEADER, clientShapeHints, resolveResultRowsMode, resultRowsForRequest } from './result-rows.ts';
 import { parseStrictParamsMode } from './validate-params.ts';
 import { filterOpsForSurface, clampSurface, advertisedOps, resolveAdvertisedSurface, type McpSurface } from './surface.ts';
-import { disabledOpsForPublishGates } from './publish-gates.ts';
+import { disabledOpsForPublishGates, EPISODE_QUERY_OP_NAME } from './publish-gates.ts';
+import { episodeRemoteRefusalError } from '../core/ops/episodes.ts';
 import { loadServeConfigs } from './serve-config.ts';
 import { buildDefaultLimiters, type RateLimiter } from './rate-limit.ts';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
@@ -253,7 +254,7 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
   // enforcement still resolves per call. mcp.advertised_surface (file plane) narrows the tool list only.
   const { fileConfig, operationConfig } = await loadServeConfigs(engine); // #6589: operations see file + env over the DB plane
   const strictParams = parseStrictParamsMode(fileConfig?.mcp?.strict_params) === 'reject';
-  const tools = buildToolDefs(advertisedOps(surfacedOps, surface, await resolveAdvertisedSurface(null, fileConfig)), { strictParams });
+  const advertisedSurface = await resolveAdvertisedSurface(null, fileConfig);
 
   /**
    * v0.41.3 (T6): single consolidated CORS header builder. Pre-fix there were
@@ -524,13 +525,12 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
         // backstop. Pre-fix this transport listed the gated ops
         // unconditionally, so gates-off served the exact listed-but-denied
         // catalog lie E5 (test/truthful-catalog.e2e-lite.test.ts) pins out.
-        const gateDisabled = await disabledOpsForPublishGates(engine, fileConfig);
-        const publishGates = publishGatesFromDisabled(surfacedOps, gateDisabled); // A2: one callability predicate + bound-client fence
-        const visibleTools = tools.filter(t => {
-          const op = operationsByName[t.name];
-          return op && isCallable(op, { transport: 'http', surface, scopes: auth.auth!.scopes, publishGates, allowedOps: surfaceAllowedOps })
-            && opAllowedForBoundClient(auth.auth!, op);
-        });
+        const gateDisabled = await disabledOpsForPublishGates(engine, fileConfig, { transport: 'http', auth: auth.auth, checkCaller: true });
+        const publishGates = publishGatesFromDisabled(surfacedOps, gateDisabled);
+        const callerOps = surfacedOps.filter(op =>
+          isCallable(op, { transport: 'http', surface, scopes: auth.auth!.scopes, publishGates, allowedOps: surfaceAllowedOps })
+          && opAllowedForBoundClient(auth.auth!, op));
+        const visibleTools = buildVisibleToolDefs(callerOps, advertisedOps(callerOps, surface, advertisedSurface), { strictParams });
         logRequest(auth.tokenName!, 'tools/list', 'success', Date.now() - startedMs);
         return Response.json(
           { result: { tools: visibleTools }, jsonrpc: '2.0', id },
@@ -546,9 +546,10 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
         // #5575: cliOnly ops reach the dispatcher's trusted_local_only refusal (the host command), never a grant-widening scope fix.
         if (op && !op.localOnly && !op.cliOnly && !operationScopesAllowed(auth.auth!.scopes, op)) {
           logRequest(auth.tokenName!, `tools/call:${toolName}`, 'denied_after_list', Date.now() - startedMs);
-          // Frozen v1 pair: `error: permission_denied` stays; `code: insufficient_scope`.
-          const denial = scopeDeniedError({ op: toolName, required: [op.scope ?? 'read', ...(op.requiredScopes ?? [])], auth: auth.auth,
-            transport: 'http', message: `Tool requires ${op.scope ?? 'read'} scope`, legacy_error: 'permission_denied' });
+          const denial = toolName === EPISODE_QUERY_OP_NAME
+            ? await episodeRemoteRefusalError(engine, operationConfig, { remote: true, transport: 'http' })
+            : scopeDeniedError({ op: toolName, required: [op.scope ?? 'read', ...(op.requiredScopes ?? [])], auth: auth.auth,
+              transport: 'http', message: `Tool requires ${op.scope ?? 'read'} scope`, legacy_error: 'permission_denied' });
           return Response.json({ jsonrpc: '2.0', id, result: qmMemoryToolResult(toolName, errorResult(denial, { remote: true, transport: 'http', auth: auth.auth }, { op: toolName }), req.headers.get(ACTOR_HEADER) != null) },
             { headers: corsHeaders(origin) });
         }

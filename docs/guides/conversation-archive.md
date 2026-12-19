@@ -12,6 +12,7 @@ gbrain transcripts archive run --dry-run               # preview the last two lo
 gbrain transcripts archive run                         # write them (keyword-only by default)
 gbrain transcripts archive run --embed                 # write, release today's open-day holds, and embed now
 gbrain transcripts archive run --quiet-minutes 0       # release today's open-day holds immediately without waiting
+gbrain transcripts archive run --max-bytes 2gb         # raise the Hermes SQLite store cap for one run (up to 16gb)
 gbrain transcripts archive backfill --from 2026-09-01  # older history, newest days first
 gbrain transcripts archive status                      # readers as of the last run, timezone, archived and held days
 gbrain doctor --only transcript_archive_freshness      # is it keeping up?
@@ -19,10 +20,12 @@ gbrain doctor --only transcript_archive_freshness      # is it keeping up?
 
 ## On by default
 
-`transcripts.archive.enabled` decides. Set to on or off, it always wins. Unset, it is on when the brain is personal
-(`brain.audience personal`, or an undeclared brain the audience heuristic reads as personal; see
+`transcripts.archive.enabled` decides. Set to on or off, it always wins. Unset, it is on when the personal host brain is active
+(`brain.audience personal`, or an undeclared host brain the audience heuristic reads as personal; see
 [ambient writeback](ambient-writeback.md#who-gets-asked-and-who-is-never-asked)) and off on a shared or unknown brain,
-which is only offered it. It is always off on a thin client and for a remote caller: the archive reads the harness
+which is only offered it. Mounted (non-`host`) brains — and invocations whose active brain cannot be resolved safely —
+keep archiving off by default even if `brain.audience` is `personal`, unless explicitly enabled with
+`gbrain --brain <id> transcripts archive on`. It is always off on a thin client and for a remote caller: the archive reads the harness
 sessions of the brain host's own machine. If the setting cannot be read, it counts as off.
 
 `gbrain init` and `gbrain setup <harness>` state the archive in their first-run settings, and an existing personal
@@ -55,6 +58,9 @@ and the next pass picks up the rest.
 
 `gbrain transcripts archive run` archives now, on demand, whatever the pass is doing; it works with automatic
 maintenance turned off (`maintenance.auto false`), and `gbrain transcripts archive status` says so when it is off.
+On a PGLite brain whose agent `gbrain serve` is still shutting down after its session, `run` waits up to 15 seconds
+for that server to exit (`GBRAIN_SERVE_TEARDOWN_WAIT_MS`, at most 60000; `0` turns the wait off), then fails with
+`pglite_busy` (`live_serve`) if the server is still running.
 
 `run` and `backfill` exit 1 when anything in the run failed, and 0 otherwise, even when most days were written:
 the days that did not make it are retried by the next run on their own, and a script or scheduler should see that
@@ -117,6 +123,24 @@ grows, and closes once its last message is older than `transcripts.archive.quiet
 Days are local days in `transcripts.archive.timezone` (an IANA name such as `America/Los_Angeles`; the machine's
 zone when unset). The first run pins the zone for the archive source, so a later timezone change never re-slices
 days already written. `run` covers today and the previous `transcripts.archive.run_window_days` days (default 2).
+
+## Large Hermes stores (`transcripts.archive.max_bytes`)
+
+By default, the Hermes SQLite adapter caps `state.db` plus its `-wal` and `-shm` sidecars at 512 MiB. When a long-lived store grows past that cap, `run`, `backfill`, and unattended maintenance fail visibly with an `archive_reader_failed` error naming the store size and cap instead of reporting no readable sessions.
+
+Raise the SQLite store cap persistently for unattended maintenance and manual runs, or override it for one run with `--max-bytes`:
+
+```bash
+gbrain config set transcripts.archive.max_bytes 2gb          # applies to archive run, backfill, and maintenance
+gbrain transcripts archive run --max-bytes 2gb --dry-run     # one-off override; takes precedence over config
+gbrain transcripts archive backfill --from 2026-09-01 --max-bytes 2gb
+```
+
+Three safety guards apply whenever the cap is raised:
+
+- **Hard ceiling (16 GiB):** values above `16gb` are rejected at `config set` time, on `--max-bytes`, and at runtime.
+- **Single snapshot + tmpdir free-space guard:** each archive run takes at most one transactional SQLite snapshot (`VACUUM INTO` / copy) per Hermes store, reuses it across scan and per-session loads, and removes the temp directory in `finally`. Before writing any snapshot bytes, gbrain checks available free space in `TMPDIR` (requiring `ceil(1.25 * storeBytes) + 64 MiB`) and fails closed if space is insufficient or unreadable.
+- **Separate JSONL cap (50 MiB):** raising `transcripts.archive.max_bytes` or `--max-bytes` for Hermes never widens single-file JSONL harnesses (`claude-code`, `codex`, `openclaw`, `grok`, `gemini-cli`) past their 50 MiB per-file memory cap.
 
 ## Backfill
 

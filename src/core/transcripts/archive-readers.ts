@@ -14,7 +14,10 @@ import { detectAdapter, harnessRoots, type HarnessRoot } from './detect.ts';
 import { discoverTranscriptFiles } from './discover.ts';
 import { openclawGatewayReader } from './openclaw-gateway.ts';
 import { archiveMessageId, type ArchiveConversation, type ArchiveReader } from './archive.ts';
-import type { ParsedSession, TranscriptFormat, TranscriptMessage } from './types.ts';
+import { addScanOnlyTurn, scanOnlyTurns, setScanOnlyTurns, type ScanOnlyTurns } from './render.ts';
+import { effectiveArchiveMaxBytes, isSqliteTranscriptFormat } from './byte-cap.ts';
+import type { HermesSnapshotPool } from './hermes-snapshot.ts';
+import { mergeMessageVoiceMetadata, type ParsedSession, type ParseSessionsOpts, type TranscriptFormat, type TranscriptMessage } from './types.ts';
 
 const NO_SESSIONS = (harness: string) => 'no readable sessions for ' + harness + '; use gbrain connectors or an export with gbrain transcripts ingest';
 
@@ -24,7 +27,7 @@ export function fileReader(root: HarnessRoot): ArchiveReader {
     harness: root.format,
     name: root.format + '-files',
     ...(present ? {} : { unavailable: NO_SESSIONS(root.format) }),
-    async *scan({ sinceMs, minMtimeMs, dayOf }) {
+    async *scan({ sinceMs, minMtimeMs, dayOf, maxBytes, snapshotPool }) {
       const floor = minMtimeMs ?? sinceMs;
       const found = new Map<string, { harness: TranscriptFormat; sessionId: string; dayIds: Map<string, Set<string>>; newest?: string; paths: string[] }>();
       let readerErr: unknown;
@@ -33,7 +36,11 @@ export function fileReader(root: HarnessRoot): ArchiveReader {
           try { if (lstatSync(file.path).mtimeMs < floor) continue; } catch { continue; }
         }
         try {
-          for await (const session of parseFile(file.path, file.format, { strict: root.format === 'hermes' })) {
+          for await (const session of parseFile(file.path, file.format, {
+            strict: root.format === 'hermes',
+            ...(maxBytes !== undefined ? { maxBytes } : {}),
+            ...(snapshotPool ? { snapshotPool } : {}),
+          })) {
             const key = session.meta.harness + '\u0000' + session.meta.sessionId;
             const seen = found.get(key) ?? { harness: session.meta.harness, sessionId: session.meta.sessionId, dayIds: new Map<string, Set<string>>(), paths: [] };
             found.set(key, seen);
@@ -55,7 +62,10 @@ export function fileReader(root: HarnessRoot): ArchiveReader {
         yield {
           harness: s.harness, conversationKey: s.sessionId, sessionId: s.sessionId, via: 'file' as const,
           days: [...s.dayIds.keys()], dayIds: Object.fromEntries([...s.dayIds].map(([d, ids]) => [d, [...ids]])), ...(s.newest ? { newest: s.newest } : {}),
-          load: () => loadSession(s.harness, s.sessionId, s.paths),
+          load: () => loadSession(s.harness, s.sessionId, s.paths, {
+            ...(maxBytes !== undefined ? { maxBytes } : {}),
+            ...(snapshotPool ? { snapshotPool } : {}),
+          }),
         };
       }
       if (readerErr !== undefined) throw readerErr;
@@ -63,10 +73,24 @@ export function fileReader(root: HarnessRoot): ArchiveReader {
   };
 }
 
-export async function* parseFile(path: string, format: TranscriptFormat, opts: { strict?: boolean } = {}): AsyncGenerator<ParsedSession> {
+export async function* parseFile(
+  path: string,
+  format: TranscriptFormat,
+  opts: { strict?: boolean; maxBytes?: number; sessionId?: string; snapshotPool?: HermesSnapshotPool } = {},
+): AsyncGenerator<ParsedSession> {
   const detected = detectAdapter(path, { explicitFormat: format });
   if (!detected.ok) return;
-  const gen = detected.adapter.parse(path);
+  const effectiveMaxBytes = effectiveArchiveMaxBytes(format, opts.maxBytes);
+  const sqlite = isSqliteTranscriptFormat(format);
+  const parseOpts: ParseSessionsOpts | undefined =
+    effectiveMaxBytes !== undefined || (sqlite && (opts.sessionId !== undefined || opts.snapshotPool !== undefined))
+      ? {
+          ...(effectiveMaxBytes !== undefined ? { maxBytes: effectiveMaxBytes } : {}),
+          ...(sqlite && opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+          ...(sqlite && opts.snapshotPool !== undefined ? { snapshotPool: opts.snapshotPool } : {}),
+        }
+      : undefined;
+  const gen = parseOpts ? detected.adapter.parse(path, parseOpts) : detected.adapter.parse(path);
   try {
     let step = await gen.next();
     while (!step.done) {
@@ -84,16 +108,29 @@ export async function* parseFile(path: string, format: TranscriptFormat, opts: {
 }
 
 /** One session read again from every file that holds it (live, rotated, reset, deleted), messages merged once each, oldest first. */
-export async function loadSession(harness: TranscriptFormat, sessionId: string, paths: string[]): Promise<ArchiveConversation | null> {
+export async function loadSession(
+  harness: TranscriptFormat,
+  sessionId: string,
+  paths: string[],
+  opts: { maxBytes?: number; snapshotPool?: HermesSnapshotPool } = {},
+): Promise<ArchiveConversation | null> {
   let meta: ParsedSession['meta'] | undefined;
   let metaNewest = '';
   const bases = new Set<string | undefined>();
-  const seen = new Set<string>();
+  const seen = new Map<string, TranscriptMessage>();
+  const seenIdx = new Map<string, number>();
+  const turns: ScanOnlyTurns = new Map();
   const messages: TranscriptMessage[] = [];
+  const filteredIds = new Set<string>();
   let allMutableClean = paths.length > 0;
   for (const path of paths) {
     let matchedPath = false;
-    for await (const session of parseFile(path, harness)) {
+    for await (const session of parseFile(path, harness, {
+      strict: harness === 'hermes',
+      ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+      ...(harness === 'hermes' ? { sessionId } : {}),
+      ...(opts.snapshotPool ? { snapshotPool: opts.snapshotPool } : {}),
+    })) {
       if (session.meta.harness !== harness || session.meta.sessionId !== sessionId) continue;
       matchedPath = true;
       if ((session.meta.raw as { mutable_clean_parse?: unknown } | undefined)?.mutable_clean_parse !== true) {
@@ -104,10 +141,30 @@ export async function loadSession(harness: TranscriptFormat, sessionId: string, 
       if (!meta || last > metaNewest) { meta = session.meta; metaNewest = last; }
       for (const m of session.messages) {
         const id = archiveMessageId(m);
-        if (seen.has(id)) continue;
-        seen.add(id);
+        const existingIdx = seenIdx.get(id);
+        if (existingIdx !== undefined) {
+          const existing = messages[existingIdx]!;
+          const merged = mergeMessageVoiceMetadata(existing, m);
+          if (merged !== existing) {
+            messages[existingIdx] = merged;
+            seen.set(id, merged);
+            const prevTurns = turns.get(existing);
+            if (prevTurns) {
+              turns.delete(existing);
+              turns.set(merged, prevTurns);
+            }
+          }
+          continue;
+        }
+        seen.set(id, m);
+        seenIdx.set(id, messages.length);
         messages.push(m);
       }
+      for (const [next, texts] of scanOnlyTurns(session) ?? []) {
+        const retained = next && seen.get(archiveMessageId(next));
+        for (const text of texts) addScanOnlyTurn(turns, retained, text);
+      }
+      for (const id of session.filteredMessageIds ?? []) filteredIds.add(id);
     }
     if (!matchedPath) allMutableClean = false;
   }
@@ -118,7 +175,9 @@ export async function loadSession(harness: TranscriptFormat, sessionId: string, 
     meta = { ...meta, raw: { ...meta.raw, mutable_clean_parse: false } };
   }
   messages.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
-  return { harness, conversationKey: sessionId, session: { meta, messages }, via: 'file' };
+  const session = { meta, messages, ...(filteredIds.size ? { filteredMessageIds: [...filteredIds] } : {}) };
+  setScanOnlyTurns(session, turns);
+  return { harness, conversationKey: sessionId, session, via: 'file' };
 }
 
 export function fileArchiveReaders(roots?: HarnessRoot[]): ArchiveReader[] {

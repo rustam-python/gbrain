@@ -239,7 +239,7 @@
             "details": {
               "audience": "personal",
               "audience_reasons": [
-                "no shared declaration; 0 non-automation client(s) active in 30d, 0 people (0 member(s), 0 unbound client(s))"
+                "declared: brain.audience=personal"
               ],
               "backstop_visibility": "private",
               "capture_lanes": {
@@ -368,7 +368,7 @@
             "elapsed_ms": "<volatile>",
             "message": "no extractions in last 7 days",
             "name": "extract_health",
-            "priority": "hygiene",
+            "priority": "p0",
             "status": "ok"
           },
           {
@@ -1536,7 +1536,7 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "message": "RLS enabled on 203/203 public tables",
+            "message": "RLS enabled on 209/209 public tables",
             "name": "rls",
             "priority": "p0",
             "status": "ok"
@@ -1595,7 +1595,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1469 column(s) verified against live schema",
+            "message": "1496 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -1603,7 +1603,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "All 203 table(s) the applied migrations create exist.",
+            "message": "All 209 table(s) the applied migrations create exist.",
             "name": "schema_missing_tables",
             "priority": "p0",
             "status": "ok"
@@ -1619,7 +1619,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 19 link verbs)",
+            "message": "Active pack: gbrain-base-v2 v1.8.0 (29 types, 19 link verbs)",
             "name": "schema_pack_active",
             "priority": "hygiene",
             "status": "ok"
@@ -2412,6 +2412,37 @@
             "category": "ops",
             "details": {
               "canary_timeout_ms": "<volatile>",
+              "chunk_fts": {
+                "backfillCursor": 0,
+                "btreeGinInstalled": true,
+                "engineKind": "postgres",
+                "indexBuilding": false,
+                "indexExists": true,
+                "indexIsComposite": true,
+                "indexMode": "btree_gin",
+                "indexValid": true,
+                "projectionRowsCount": 23,
+                "rlsActive": false,
+                "rlsReadable": true,
+                "sampledDrift": {
+                  "drifted": 0,
+                  "missing": 0,
+                  "nullVector": 0,
+                  "total": 0
+                },
+                "selectable": true,
+                "sourceChunksCount": 23,
+                "state": "ready",
+                "storageBytes": {
+                  "heapBytes": 8192,
+                  "indexBytes": 40960,
+                  "toastBytes": 8192,
+                  "totalBytes": 57344
+                },
+                "tableExists": true,
+                "useChunkFts": "on",
+                "version": "1"
+              },
               "docs": "docs/guides/troubleshooting.md#keyword-search-times-out-on-a-large-postgres-brain",
               "negative_cache": {
                 "last_timeout_at": null,
@@ -3153,6 +3184,18 @@
             "priority": "hygiene",
             "readiness_state": "not_applicable",
             "severity": "info",
+            "status": "ok"
+          },
+          {
+            "category": "ops",
+            "details": {
+              "declared": "personal",
+              "source": "db"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "brain.audience is declared as 'personal'.",
+            "name": "brain_audience",
+            "priority": "hygiene",
             "status": "ok"
           },
           {
@@ -4767,15 +4810,7 @@
               "docs": "docs/guides/repair.md#unindexed-files",
               "sources": [
                 {
-                  "source_id": "default",
-                  "state": "missing"
-                },
-                {
                   "source_id": "notes",
-                  "state": "missing"
-                },
-                {
-                  "source_id": "plain",
                   "state": "missing"
                 }
               ]
@@ -4787,12 +4822,12 @@
                 "gbrain",
                 "sources",
                 "retry-held",
-                "default",
+                "notes",
                 "--unindexed",
                 "--brain",
                 "host"
               ],
-              "command": "gbrain sources retry-held default --unindexed --brain host",
+              "command": "gbrain sources retry-held notes --unindexed --brain host",
               "consent": [],
               "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
               "next": "run",
@@ -4803,12 +4838,12 @@
                   "gbrain",
                   "sync",
                   "--source",
-                  "default",
+                  "notes",
                   "--no-pull",
                   "--brain",
                   "host"
                 ],
-                "command": "gbrain sync --source default --no-pull --brain host",
+                "command": "gbrain sync --source notes --no-pull --brain host",
                 "consent": [],
                 "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
                 "next": "run",
@@ -4824,7 +4859,7 @@
                     "host"
                   ]
                 },
-                "why": "The sync re-screens the scheduled files of default: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status default lists."
+                "why": "The sync re-screens the scheduled files of notes: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status notes lists."
               },
               "verify": {
                 "argv": [
@@ -4837,9 +4872,9 @@
                   "host"
                 ]
               },
-              "why": "Finds the committed files of default with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
+              "why": "Finds the committed files of notes with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
             },
-            "message": "Unindexed files are not known for default (not computed yet), notes (not computed yet), plain (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
+            "message": "Unindexed files are not known for notes (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
             "name": "unindexed_files",
             "priority": "hygiene",
             "readiness_state": "unknown",
@@ -5762,7 +5797,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack gbrain-base-v2@1.7.0+c897d4c4 is current (no successor declared)",
+            "message": "Active pack gbrain-base-v2@1.8.0+10d9451c is current (no successor declared)",
             "name": "pack_upgrade_available",
             "priority": "hygiene",
             "status": "ok"
@@ -5770,7 +5805,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "5 distinct typed values (pack gbrain-base-v2 declares 28)",
+            "message": "5 distinct typed values (pack gbrain-base-v2 declares 29)",
             "name": "type_proliferation",
             "priority": "hygiene",
             "status": "ok"
@@ -6354,7 +6389,7 @@
             "details": {
               "audience": "personal",
               "audience_reasons": [
-                "no shared declaration; 0 non-automation client(s) active in 30d, 0 people (0 member(s), 0 unbound client(s))"
+                "declared: brain.audience=personal"
               ],
               "backstop_visibility": "private",
               "capture_lanes": {
@@ -6483,7 +6518,7 @@
             "elapsed_ms": "<volatile>",
             "message": "no extractions in last 7 days",
             "name": "extract_health",
-            "priority": "hygiene",
+            "priority": "p0",
             "status": "ok"
           },
           {
@@ -7651,7 +7686,7 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "message": "RLS enabled on 203/203 public tables",
+            "message": "RLS enabled on 209/209 public tables",
             "name": "rls",
             "priority": "p0",
             "status": "ok"
@@ -7710,7 +7745,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1469 column(s) verified against live schema",
+            "message": "1496 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -7718,7 +7753,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "All 203 table(s) the applied migrations create exist.",
+            "message": "All 209 table(s) the applied migrations create exist.",
             "name": "schema_missing_tables",
             "priority": "p0",
             "status": "ok"
@@ -7734,7 +7769,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 19 link verbs)",
+            "message": "Active pack: gbrain-base-v2 v1.8.0 (29 types, 19 link verbs)",
             "name": "schema_pack_active",
             "priority": "hygiene",
             "status": "ok"
@@ -8527,6 +8562,37 @@
             "category": "ops",
             "details": {
               "canary_timeout_ms": "<volatile>",
+              "chunk_fts": {
+                "backfillCursor": 0,
+                "btreeGinInstalled": true,
+                "engineKind": "postgres",
+                "indexBuilding": false,
+                "indexExists": true,
+                "indexIsComposite": true,
+                "indexMode": "btree_gin",
+                "indexValid": true,
+                "projectionRowsCount": 23,
+                "rlsActive": false,
+                "rlsReadable": true,
+                "sampledDrift": {
+                  "drifted": 0,
+                  "missing": 0,
+                  "nullVector": 0,
+                  "total": 0
+                },
+                "selectable": true,
+                "sourceChunksCount": 23,
+                "state": "ready",
+                "storageBytes": {
+                  "heapBytes": 8192,
+                  "indexBytes": 40960,
+                  "toastBytes": 8192,
+                  "totalBytes": 57344
+                },
+                "tableExists": true,
+                "useChunkFts": "on",
+                "version": "1"
+              },
               "docs": "docs/guides/troubleshooting.md#keyword-search-times-out-on-a-large-postgres-brain",
               "negative_cache": {
                 "last_timeout_at": null,
@@ -9268,6 +9334,18 @@
             "priority": "hygiene",
             "readiness_state": "not_applicable",
             "severity": "info",
+            "status": "ok"
+          },
+          {
+            "category": "ops",
+            "details": {
+              "declared": "personal",
+              "source": "db"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "brain.audience is declared as 'personal'.",
+            "name": "brain_audience",
+            "priority": "hygiene",
             "status": "ok"
           },
           {
@@ -10894,15 +10972,7 @@
               "docs": "docs/guides/repair.md#unindexed-files",
               "sources": [
                 {
-                  "source_id": "default",
-                  "state": "missing"
-                },
-                {
                   "source_id": "notes",
-                  "state": "missing"
-                },
-                {
-                  "source_id": "plain",
                   "state": "missing"
                 }
               ]
@@ -10914,12 +10984,12 @@
                 "gbrain",
                 "sources",
                 "retry-held",
-                "default",
+                "notes",
                 "--unindexed",
                 "--brain",
                 "host"
               ],
-              "command": "gbrain sources retry-held default --unindexed --brain host",
+              "command": "gbrain sources retry-held notes --unindexed --brain host",
               "consent": [],
               "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
               "next": "run",
@@ -10930,12 +11000,12 @@
                   "gbrain",
                   "sync",
                   "--source",
-                  "default",
+                  "notes",
                   "--no-pull",
                   "--brain",
                   "host"
                 ],
-                "command": "gbrain sync --source default --no-pull --brain host",
+                "command": "gbrain sync --source notes --no-pull --brain host",
                 "consent": [],
                 "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
                 "next": "run",
@@ -10951,7 +11021,7 @@
                     "host"
                   ]
                 },
-                "why": "The sync re-screens the scheduled files of default: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status default lists."
+                "why": "The sync re-screens the scheduled files of notes: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status notes lists."
               },
               "verify": {
                 "argv": [
@@ -10964,9 +11034,9 @@
                   "host"
                 ]
               },
-              "why": "Finds the committed files of default with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
+              "why": "Finds the committed files of notes with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
             },
-            "message": "Unindexed files are not known for default (not computed yet), notes (not computed yet), plain (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
+            "message": "Unindexed files are not known for notes (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
             "name": "unindexed_files",
             "priority": "hygiene",
             "readiness_state": "unknown",
@@ -11889,7 +11959,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack gbrain-base-v2@1.7.0+c897d4c4 is current (no successor declared)",
+            "message": "Active pack gbrain-base-v2@1.8.0+10d9451c is current (no successor declared)",
             "name": "pack_upgrade_available",
             "priority": "hygiene",
             "status": "ok"
@@ -11897,7 +11967,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "5 distinct typed values (pack gbrain-base-v2 declares 28)",
+            "message": "5 distinct typed values (pack gbrain-base-v2 declares 29)",
             "name": "type_proliferation",
             "priority": "hygiene",
             "status": "ok"

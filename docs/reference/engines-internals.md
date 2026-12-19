@@ -223,6 +223,9 @@ CREATE POLICY page_segment_derivations_scope_filter ON page_segment_derivations
 CREATE POLICY content_chunks_scope_filter ON content_chunks
   USING (current_setting('app.scopes', true) = '*'
          OR EXISTS (SELECT 1 FROM pages p WHERE p.id = page_id));
+CREATE POLICY chunk_fts_scope_filter ON chunk_fts
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
 -- A write role books segmented derivation spend and records derivation purges
 -- here; without a policy those writes are refused.
 CREATE POLICY page_derivation_spend_scope_filter ON page_derivation_spend
@@ -237,7 +240,7 @@ CREATE POLICY page_segment_derivation_purge_pages_scope_filter ON page_segment_d
 
 -- A read role that searches and reads pages. The other tables it reads
 -- (config, timeline_entries, facts, ...) need policies of their own.
-GRANT SELECT ON pages, content_chunks, page_body_manifest, page_segment_texts,
+GRANT SELECT ON pages, content_chunks, chunk_fts, page_body_manifest, page_segment_texts,
   page_view_digests, sources, needs_rederive TO <reader-role>;
 
 -- If the runtime role OWNS these tables, as for pages:
@@ -252,6 +255,7 @@ ALTER TABLE page_derivation_spend FORCE ROW LEVEL SECURITY;
 ALTER TABLE page_segment_derivation_purges FORCE ROW LEVEL SECURITY;
 ALTER TABLE page_segment_derivation_purge_pages FORCE ROW LEVEL SECURITY;
 ALTER TABLE content_chunks FORCE ROW LEVEL SECURITY;
+ALTER TABLE chunk_fts FORCE ROW LEVEL SECURITY;
 ALTER TABLE needs_rederive FORCE ROW LEVEL SECURITY;
 ```
 <!-- gbrain:segmented-rls-recipe:end -->
@@ -405,13 +409,15 @@ updates that row in `facts`, and the write role then needs a permissive `UPDATE`
 `facts` covering the row, beside its `SELECT` policy, or the guard refuses the insert with the
 same `writer_coordinator_required` error.
 
-**Check that the upgrade replaced every guard.** Migrations v318 and v321 can only replace a guard
+**Check that the upgrade replaced every guard.** Migrations v318, v321 and v350 can only replace a guard
 function the role running them owns. A guard owned by another role is left as it was, and each
 migration only names it in one stderr line. Left by v318, it still lets a scoped writer without
 ledger policies through (`guards: N purge or withdrawal guard(s) still read their ledgers as empty ...`).
 Left by v321, a facts guard still lacks the name-tag rule, so a claim forgotten or
 purged under another subject can come back on a name tag (`guards: N purge or withdrawal guard(s)
-keep their body from before name keys ...`). After upgrading, run this as any role that can read
+keep their body from before name keys ...`). Left by v350, a withdrawal guard still lacks the scope-page
+rule, so a claim forgotten on the scope page (`memory/scope`) and saved there again is stored active
+(`guards: N withdrawal guard(s) keep their body from before the scope-page rule ...`). After upgrading, run this as any role that can read
 the catalog. Every one of the seven rows must show `fails_closed = t`:
 
 ```sql
@@ -429,10 +435,11 @@ For a row with `fails_closed = f`, connect as the role in its `owner` column and
 `gbrain apply-migrations --yes`, or start gbrain: every migration run re-creates a guard that
 is missing its check or its current body, provided the migrating role owns it. You can also run
 gbrain once as the owning role instead. Run the query again to confirm. The query sees only the
-ledger check, so a facts guard v321 left still shows `fails_closed = t`. On Postgres, `gbrain doctor`
+ledger check, so a facts guard v321 or v350 left still shows `fails_closed = t`. On Postgres, `gbrain doctor`
 (`guard_ledger_checks`) runs the same check, also checks the current body of the three facts guards
-(`unbacked_page` in `gbrain_refuse_purged_fact`, `memory/scope` in `gbrain_preserve_fact_withdrawal`
-and `gbrain_guard_inserted_facts`), and names each guard left behind with its owner, and the fix:
+(`unbacked_page` in `gbrain_refuse_purged_fact`; in `gbrain_preserve_fact_withdrawal` and
+`gbrain_guard_inserted_facts`, the scope-page test `source_markdown_slug, '') = 'memory/scope'`, since a
+body from before v350 already holds the plain `memory/scope` text), and names each guard left behind with its owner, and the fix:
 `gbrain apply-migrations --yes` when the doctor's role may re-create it, else the
 `ALTER FUNCTION ... OWNER TO` SQL to run as the owning role first.
 
@@ -516,6 +523,15 @@ CREATE POLICY page_projection_jobs_writer ON page_projection_jobs FOR ALL TO <wr
   USING (true) WITH CHECK (true);
 CREATE POLICY trust_policy_state_writer ON trust_policy_state FOR ALL TO <writer-role>
   USING (true) WITH CHECK (true);
+-- Skinny Postgres keyword FTS projection (v354); kept in sync by triggers on content_chunks and pages.
+CREATE POLICY content_chunks_writer_scope ON content_chunks FOR ALL TO <writer-role>
+  USING (EXISTS (SELECT 1 FROM pages p WHERE p.id = page_id))
+  WITH CHECK (EXISTS (SELECT 1 FROM pages p WHERE p.id = page_id));
+CREATE POLICY chunk_fts_writer_scope ON chunk_fts FOR ALL TO <writer-role>
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')))
+  WITH CHECK (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
 -- Which sources are guest sources and who writes them: every row, read only.
 CREATE POLICY guest_sources_writer ON guest_sources FOR SELECT TO <writer-role>
   USING (true);

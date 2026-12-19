@@ -8,6 +8,7 @@
  * never a config key).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import type { BrainEngine } from '../../src/core/engine.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
@@ -15,6 +16,7 @@ import { serializeMarkdown } from '../../src/core/markdown.ts';
 import { configureGateway, resetGateway, __setChatTransportForTests, __setDecideTransportForTests } from '../../src/core/ai/gateway.ts';
 import { readDecideConfig } from '../../src/core/ai/decide/config.ts';
 import { checkEgress } from '../../src/core/ai/decide/egress.ts';
+import { withCallerAccess } from '../../src/core/search/private-visibility.ts';
 import { runDecide } from '../../src/core/ai/decide/index.ts';
 import { buildReceiptRows } from '../../src/core/ai/decide/receipts.ts';
 import {
@@ -80,6 +82,28 @@ describe('egress gate', () => {
     expect(allowed.refused).toEqual({});
   });
 
+  test('extra_slugs fail closed on empty entries, mixed world+private, and state-level items', async () => {
+    const cfg = readDecideConfig(CONSENT);
+    const emptyExtra: EvidenceItem = { ...cand('notes/world'), extra_slugs: [''] };
+    const mixedExtra: EvidenceItem = { ...cand('notes/world'), extra_slugs: ['notes/world', 'notes/private'] };
+    const worldExtra: EvidenceItem = { ...cand('notes/world'), extra_slugs: ['notes/world'] };
+    const v = await checkEgress(engine, cfg, 'typesafe:jev-1.13.0', STATE, [
+      q('empty', emptyExtra),
+      q('mixed', mixedExtra),
+      q('ok', worldExtra),
+    ]);
+    expect(v.refused).toEqual({ empty: 'egress_private_denied', mixed: 'egress_private_denied' });
+    const stateDenied = await checkEgress(
+      engine,
+      cfg,
+      'typesafe:jev-1.13.0',
+      { ...STATE, promoted: { ...cand('notes/world'), extra_slugs: ['notes/private'] } },
+      [q('ok', worldExtra)],
+    );
+    expect(stateDenied.stateRefused).toBe('egress_private_denied');
+    expect(stateDenied.refused).toEqual({ ok: 'egress_private_denied' });
+  });
+
   test('multi-source: the same slug is judged per (source, slug)', async () => {
     await engine.executeRaw(`INSERT INTO sources (id, name) VALUES ('other', 'other') ON CONFLICT DO NOTHING`);
     await page('notes/world', 'note', { visibility: 'private' }, 'other');
@@ -108,6 +132,40 @@ describe('egress gate', () => {
   test('llm: provider follows chat egress rules (private content allowed there)', async () => {
     const v = await checkEgress(engine, readDecideConfig({}), 'llm:openai:gpt-4o-mini', STATE, [q('p', cand('notes/private'))]);
     expect(v.refused).toEqual({});
+  });
+
+  test('#11799: world pages still pass egress when an owner_only source or OWNER_ONLY_HELD mark exists, while owner_only pages stay denied', async () => {
+    await engine.executeRaw(`INSERT INTO sources (id, name, config) VALUES ('owner-only-src', 'Owner Only', jsonb_build_object('owner_only', true)) ON CONFLICT (id) DO UPDATE SET config = jsonb_build_object('owner_only', true)`);
+    await page('notes/owner-only', 'note', {}, 'owner-only-src');
+    const cfg = readDecideConfig(CONSENT);
+    const questions = [q('w', cand('notes/world')), q('p', cand('notes/private')), q('oo', cand('notes/owner-only', 'owner-only-src'))];
+    const v = await checkEgress(engine, cfg, 'typesafe:jev-1.13.0', STATE, questions);
+    expect(v.refused).toEqual({ p: 'egress_private_denied', oo: 'egress_private_denied' });
+    // Even inside an owner caller record, third-party egress keeps private and owner_only pages denied when egressPrivate='deny'.
+    const asOwner = await withCallerAccess({ owner: true }, () => checkEgress(engine, cfg, 'typesafe:jev-1.13.0', STATE, questions));
+    expect(asOwner.refused).toEqual({ p: 'egress_private_denied', oo: 'egress_private_denied' });
+    // After removing the owner_only source, OWNER_ONLY_HELD remains on owner_only_marks; world pages must still pass.
+    await engine.executeRaw(`DELETE FROM pages WHERE source_id = 'owner-only-src'`);
+    await engine.executeRaw(`DELETE FROM sources WHERE id = 'owner-only-src'`);
+    const afterDelete = await checkEgress(engine, cfg, 'typesafe:jev-1.13.0', STATE, [q('w', cand('notes/world')), q('p', cand('notes/private'))]);
+    expect(afterDelete.refused).toEqual({ p: 'egress_private_denied' });
+  });
+
+  test('#11799: checkEgress hydrates an uncached engine schemaVersion and fails closed when config.version is unreadable', async () => {
+    await engine.setConfig('version', '351');
+    await engine.executeRaw(`INSERT INTO sources (id, name, config) VALUES ('oo-uncached', 'OO Uncached', jsonb_build_object('owner_only', true)) ON CONFLICT (id) DO UPDATE SET config = jsonb_build_object('owner_only', true)`);
+    const cfg = readDecideConfig(CONSENT);
+    const questions = [q('w', cand('notes/world')), q('p', cand('notes/private'))];
+    const uncachedValid = {
+      executeRaw: engine.executeRaw.bind(engine),
+      getConfig: engine.getConfig.bind(engine),
+    } as unknown as BrainEngine;
+    expect((await checkEgress(uncachedValid, cfg, 'typesafe:jev-1.13.0', STATE, questions)).refused).toEqual({ p: 'egress_private_denied' });
+    const uncachedBroken = {
+      executeRaw: engine.executeRaw.bind(engine),
+      getConfig: async () => { throw new Error('config unreadable'); },
+    } as unknown as BrainEngine;
+    expect((await checkEgress(uncachedBroken, cfg, 'typesafe:jev-1.13.0', STATE, questions)).refused).toEqual({ w: 'egress_private_denied', p: 'egress_private_denied' });
   });
 });
 

@@ -95,6 +95,7 @@ export async function resolveCacheSearchMode(engine: BrainEngine, opts: HybridSe
       metadata_boost_gate: normalizeMetadataBoostGate(opts?.metadataBoostGate),
       // W3 — rerank gate per-call thread-through (eval A/B; knobsHash `rrg=`).
       reranker_gate: normalizeRerankGate(opts?.rerankGate),
+      supersession_promote: typeof opts?.supersessionPromote === 'boolean' ? opts.supersessionPromote : undefined,
     },
   }), opts?.pageRankCut);
   return { modeInputForCache, resolvedForCache, knobsHash };
@@ -220,8 +221,9 @@ export function semanticCacheSkipped(opts: HybridSearchOpts | undefined, semanti
   // of knobsHash, so a filtered result set could be served to an unfiltered
   // lookup (and vice versa). Relative forms ('60d') also resolve to a
   // now-relative timestamp, which a persisted cache row can't express.
+  const hasDateBound = (v: unknown) => typeof v === 'string' ? v.trim() !== '' : Boolean(v);
   const dateFiltered =
-    Boolean(opts?.since ?? opts?.afterDate) || Boolean(opts?.until ?? opts?.beforeDate);
+    hasDateBound(opts?.since) || hasDateBound(opts?.afterDate) || hasDateBound(opts?.until) || hasDateBound(opts?.beforeDate);
   // #3985: type-filtered requests skip the cache — `types` is not part of
   // knobsHash, so a filtered result set could be served to an unfiltered
   // lookup (and vice versa). Mirrors the #3442 date-filter bypass.

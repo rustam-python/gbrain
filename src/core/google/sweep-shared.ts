@@ -3,7 +3,7 @@
  * primitives every Google sweep (contacts, calendar, Gmail) shares. Peeled
  * from google-source.ts so the sweeps can live in their own modules.
  */
-import { closeSync, existsSync, fchmodSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fchmodSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { BrainEngine } from '../engine.ts';
@@ -12,7 +12,7 @@ import type { CredentialEntry } from '../creds/vault.ts';
 import type { ManagedConnectorSync } from '../persistence/connector-sync.ts';
 import { connectorRender } from '../connectors/connector-text.ts';
 import { isWriteTargetContained } from '../path-confine.ts';
-import { mkdirPrivate } from '../atomic-write.ts';
+import { atomicWriteFileSync, mkdirPrivate } from '../atomic-write.ts';
 import { replaceableFile, type StoredBody } from '../facts/file-body-guard.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, replaceOrInsertFactsFence } from '../facts-fence.ts';
 import { carryStoredFences, hasFence } from '../connectors/fence-carry.ts';
@@ -25,14 +25,84 @@ import { isWriteThroughDisabled } from '../write-through.ts';
 import { isSourceDbOnlySlug } from '../persistence/source-storage.ts';
 import { intentCarriesPurgedContent } from '../persistence/purged-intent.ts';
 import type { ParseOpts } from '../markdown.ts';
-import type { GoogleSourceConfig, GoogleSourceState } from './types.ts';
+import type { GmailThreadData, GoogleSourceConfig, GoogleSourceState } from './types.ts';
+import type { IngestTier } from './ingest-tiers.ts';
 import type { LoopsExclusionPolicy } from './loops-exclusion.ts';
 
 /** The "my addresses" identity set: account + Gmail sendAs aliases. */
-import type { PrivateSenders } from './ingest-tiers.ts';
+import { parsePrivateSenders, type PrivateSenders } from './ingest-tiers.ts';
 import { CredentialError } from '../creds/errors.ts';
 import { jsonbSafeJson, truncateUtf8 } from '../text-safe.ts';
 import { CONNECTOR_AUTHOR_PREFIX } from '../persistence/content-author-schema.ts';
+
+export function googleStateFile(dir: string): string {
+  return join(dir, '.google-source.json');
+}
+
+export function emptyGoogleState(): GoogleSourceState {
+  return {
+    gmail_history_id: null,
+    gmail_backfill_floor_ms: null,
+    gmail_backfill_done: false,
+    gmail_newest_ms: null,
+    calendar_sync_token: null,
+    calendar_id: null,
+    calendar_horizon_ms: null,
+    contacts_sync_token: null,
+    last_full_at: null,
+  };
+}
+
+export function readGoogleState(dir: string): GoogleSourceState {
+  const file = googleStateFile(dir);
+  if (!existsSync(file)) return emptyGoogleState();
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf-8')) as Partial<GoogleSourceState>;
+    return { ...emptyGoogleState(), ...parsed };
+  } catch (e) {
+    const quarantine = `${file}.corrupt`;
+    let failure: { step: 'chmod' | 'rename'; path: string; error: unknown } | null = null;
+    try {
+      chmodSync(file, 0o600);
+    } catch (error) {
+      failure = { step: 'chmod', path: file, error };
+    }
+    try {
+      renameSync(file, quarantine);
+      if (failure) failure.path = quarantine;
+    } catch (error) {
+      failure ??= { step: 'rename', path: file, error };
+    }
+    process.stderr.write(
+      `[google] state file ${file} was corrupt (${e instanceof Error ? e.message : String(e)}); ` +
+        `quarantined to .corrupt — cursors reset, the next sync re-anchors and resumes.\n`,
+    );
+    if (failure) {
+      process.stderr.write(
+        `[google] could not secure the quarantined state file ${failure.path}: ${failure.step} failed ` +
+          `(${failure.error instanceof Error ? failure.error.message : String(failure.error)}). ` +
+          `It may be readable by other local users; run chmod 600 ${failure.path} or delete it.\n`,
+      );
+    }
+    return emptyGoogleState();
+  }
+}
+
+export function writeGoogleState(dir: string, state: GoogleSourceState): void {
+  mkdirPrivate(dir);
+  atomicWriteFileSync(googleStateFile(dir), JSON.stringify(state, null, 2), { mode: 0o600 });
+}
+
+/** Reads a source's private-senders file; a missing or unreadable file throws private_senders_unreadable rather than run without it. */
+export function loadPrivateSenders(path: string): PrivateSenders {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf-8');
+  } catch (e) {
+    throw new CredentialError('private_senders_unreadable', ' (' + String((e as { code?: unknown } | null)?.code ?? 'read failed') + ')');
+  }
+  return parsePrivateSenders(text);
+}
 
 export function myAddressSet(entry: CredentialEntry): Set<string> {
   const out = new Set<string>();
@@ -124,6 +194,8 @@ export interface GoogleSyncDeps {
   privateSenders?: PrivateSenders | null;
   /** #9389: rewrite each fetched Gmail body through gmail-redact.ts before anything reads it (`google.gmail.redact_credentials`). */
   redactCredentials?: boolean;
+  /** #9011: Gmail threads whose page publication is still pending; loops/grace holds derive only after their write commits. */
+  pendingLoopDerivations?: Array<{ writeId: string; thread: GmailThreadData; slug: string; tier: IngestTier; newestMs: number; summary: GoogleSyncSummary }>;
 }
 
 export type ActivePack = ParseOpts['activePack'];
@@ -183,6 +255,7 @@ export async function importRendered(
   countedSlugs: Set<string>,
   identity: Record<string, string | readonly string[]> = {},
   legacyPurgeCheckMarkdown?: string,
+  out?: { pendingWriteId?: string },
 ): Promise<string | null> {
   markdown = connectorRender(markdown, { path: relPath, account: deps.cfg.account, ...identity });
   const slug = slugifyPath(relPath);
@@ -204,6 +277,7 @@ export async function importRendered(
   if (deps.managed) {
     const result = await deps.managed.importMarkdown(relPath, markdown);
     if (result.purged) return null;
+    if (result.pending && result.writeId && out) out.pendingWriteId = result.writeId;
     if (result.status === 'imported') {
       summary.pagesAffected.push(result.slug);
       summary.chunksCreated += result.chunks;

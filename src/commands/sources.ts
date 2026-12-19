@@ -34,6 +34,7 @@
  */
 
 import { writeFileSync, unlinkSync, existsSync } from 'fs';
+import { ensureLocalGitExclude } from '../cli/local-git-exclude.ts';
 import { join } from 'path';
 import { createHash } from 'crypto';
 import type { BrainEngine } from '../core/engine.ts';
@@ -814,10 +815,9 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
   // PR6 D5b: FK-RESTRICT pre-check — a referenced source refuses with revoke
   // guidance, never a raw FK violation.
   const referents = await clientsReferencingSource(engine, id);
-  if (referents.length > 0) {
-    console.error(formatClientReferentsBlock(id, referents));
-    process.exit(5);
-  }
+  if (referents.length > 0) { console.error(formatClientReferentsBlock(id, referents)); process.exit(5); }
+  const epBlock = await (await import('../core/episodes/removal-guard.ts')).episodeBlockMessageForCli(engine, id);
+  if (epBlock) { console.error(epBlock); process.exit(5); }
 
   // cathedral-6 (F1): the row DELETE commits FIRST — atomically with an in-tx
   // referents re-check — and external teardown (unharden: git scaffolding /
@@ -831,19 +831,18 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
   // GST-3022: an owned-folder source's files leave its folder in one commit first (Git is the parent); a failure keeps the row.
   class SourceReferencedError extends Error {}
   try {
-    await (await import('../core/owned-folder/remove.ts')).removeOwnedFolderThen(engine, id, { keep: keepStorage }, () => engine.transaction(async (tx) => {
+    await (await import('../core/owned-folder/remove.ts')).removeOwnedFolderThen(engine, id, { keep: keepStorage, cleanupOperation: 'remove', cleanupHolder: 'unmanaged:cli-remove' }, (claim) => engine.transaction(async (tx) => {
+      await (await import('../core/episodes/removal-guard.ts')).assertSourceCleanupClaimInTx(tx, id, claim);
       const cols = await preflightOauthClientColumns(sqlQueryForEngine(tx));
       if (cols.has('source_id')) {
-        // PHYSICAL count (no deleted_at filter): the FK ignores soft-deletion.
-        const rows = await tx.executeRaw<{ n: string }>(
-          `SELECT COUNT(*)::text AS n FROM oauth_clients WHERE source_id = $1`,
-          [id],
-        );
+        const rows = await tx.executeRaw<{ n: string }>(`SELECT COUNT(*)::text AS n FROM oauth_clients WHERE source_id = $1`, [id]);
         if (Number(rows[0]?.n ?? 0) > 0) throw new SourceReferencedError();
       }
       await deleteSourceRow(tx, id);
     }));
   } catch (e) {
+    const epMsg = await (await import('../core/episodes/removal-guard.ts')).episodeRemovalFailureMessageForCli(engine, id, e);
+    if (epMsg) { console.error(epMsg); process.exit(5); }
     const code = typeof e === 'object' && e !== null && 'code' in e ? String((e as { code?: unknown }).code) : '';
     if (e instanceof SourceReferencedError || code === '23503') {
       const raced = await clientsReferencingSource(engine, id);
@@ -1053,12 +1052,16 @@ async function runPurge(engine: BrainEngine, args: string[]): Promise<void> {
     // PR6 D5b: FK-RESTRICT pre-check — refuse with revoke guidance instead of
     // letting the raw FK violation surface from the DELETE.
     const referents = await clientsReferencingSource(engine, id);
-    if (referents.length > 0) {
-      console.error(formatClientReferentsBlock(id, referents));
-      process.exit(5);
+    if (referents.length > 0) { console.error(formatClientReferentsBlock(id, referents)); process.exit(5); }
+    const epBlock = await (await import('../core/episodes/removal-guard.ts')).episodeBlockMessageForCli(engine, id);
+    if (epBlock) { console.error(epBlock); process.exit(5); }
+    try {
+      await (await import('../core/owned-folder/remove.ts')).removeOwnedFolderThen(engine, id, { cleanupOperation: 'purge', cleanupHolder: 'unmanaged:cli-purge' }, (claim) => deleteSourceRow(engine, id, { claim }));
+    } catch (e) {
+      const epMsg = await (await import('../core/episodes/removal-guard.ts')).episodeRemovalFailureMessageForCli(engine, id, e);
+      if (epMsg) { console.error(epMsg); process.exit(5); }
+      throw e;
     }
-
-    await (await import('../core/owned-folder/remove.ts')).removeOwnedFolderThen(engine, id, {}, () => deleteSourceRow(engine, id));
     console.log(`Permanently deleted source "${id}" (${impact.pageCount} pages cascaded).`);
     return;
   }
@@ -1110,12 +1113,12 @@ async function runRename(engine: BrainEngine, args: string[]): Promise<void> {
     console.error('Usage: gbrain sources rename <id> <new-display-name>');
     process.exit(2);
   }
-  const src = await fetchSource(engine, id);
+  const src = await engine.getSource(id);
   if (!src) {
     console.error(`Source "${id}" not found.`);
     process.exit(4);
   }
-  await engine.executeRaw(`UPDATE sources SET name = $1 WHERE id = $2`, [newName, id]);
+  await engine.renameSource(id, newName);
   console.log(`Renamed source "${id}" display: ${src.name} → ${newName} (id is immutable).`);
 }
 
@@ -1147,9 +1150,11 @@ function runAttach(args: string[]): void {
     process.exit(2);
   }
   validateSourceId(id);
-  const dotfile = join(process.cwd(), '.gbrain-source');
+  const cwd = process.cwd();
+  const dotfile = join(cwd, '.gbrain-source');
   writeFileSync(dotfile, id + '\n', 'utf8');
-  console.log(`Attached ${process.cwd()} to source "${id}" via .gbrain-source.`);
+  ensureLocalGitExclude(cwd, [dotfile]);
+  console.log(`Attached ${cwd} to source "${id}" via .gbrain-source.`);
   console.log(`Commands run from this directory (or any subdirectory) will default to this source.`);
 }
 
