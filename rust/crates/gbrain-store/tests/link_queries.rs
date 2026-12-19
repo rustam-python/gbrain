@@ -5,6 +5,7 @@
 mod common;
 
 use common::TempDir;
+use gbrain_store::error::STORE_CORRUPT;
 use gbrain_store::link_queries::{
     ChainHopOptions, DerivedItem, FanoutOptions, GraphScope, LinkSourcesOptions, OrphanOptions,
     PageRef, RemoveBySourceOptions,
@@ -13,12 +14,13 @@ use gbrain_store::links::{AddLinkOptions, LinkScope};
 use gbrain_store::pages::{PageInput, PutPageOptions};
 use gbrain_store::redb_kv::RedbKv;
 use gbrain_store::sources::SourceInput;
-use gbrain_store::{OpenOptions, Store, SystemEnv};
+use gbrain_store::{Kv, OpenOptions, Store, SystemEnv, keys};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 struct Brain {
     _dir: TempDir,
+    kv: Arc<RedbKv>,
     store: Store,
 }
 
@@ -26,8 +28,13 @@ impl Brain {
     fn new(name: &str) -> Self {
         let dir = TempDir::new(name);
         let kv = Arc::new(RedbKv::open_path(&dir.path().join("records.redb")).unwrap());
-        let store = Store::open_kv(kv, Arc::new(SystemEnv), OpenOptions::default()).unwrap();
-        Brain { _dir: dir, store }
+        let store =
+            Store::open_kv(kv.clone(), Arc::new(SystemEnv), OpenOptions::default()).unwrap();
+        Brain {
+            _dir: dir,
+            kv,
+            store,
+        }
     }
 
     fn source(&self, id: &str) {
@@ -681,6 +688,76 @@ fn relational_fanout_walks_typed_edges() {
     assert!(scoped.is_empty());
 }
 
+/// A page record whose id key is gone (an old or damaged store) is a corrupt record, not a program
+/// bug: the walk refuses with `store_corrupt` instead of panicking.
+#[test]
+fn relational_fanout_refuses_a_seed_whose_id_key_is_missing() {
+    let b = Brain::new("lq-fanout-dangling");
+    let (seed, _) = b.page("seed", "default", "note");
+    b.page("inv-a", "default", "note");
+    b.link("seed", "inv-a", "invested_in", "markdown");
+
+    let mut tx = b.kv.begin_write().unwrap();
+    tx.delete(&keys::page_id(seed)).unwrap();
+    tx.commit().unwrap();
+
+    let options = FanoutOptions {
+        link_types: Some(vec!["invested_in".into()]),
+        direction: Some("out".into()),
+        depth: 1,
+        limit: 50,
+        ..FanoutOptions::default()
+    };
+    let error = b
+        .store
+        .relational_fanout(&["seed".into()], &options)
+        .expect_err("a seed page with no id key is refused");
+    assert_eq!(error.code, STORE_CORRUPT);
+    assert!(
+        error.message.contains(&format!("id {seed}")),
+        "the message names the seed id {seed}: {}",
+        error.message
+    );
+}
+
+/// An id key that points at a record key nothing holds is also a corrupt store, but the id key is
+/// there: the refusal must not say it is missing.
+#[test]
+fn relational_fanout_refuses_a_seed_whose_id_key_points_at_no_record() {
+    let b = Brain::new("lq-fanout-unresolved");
+    let (seed, _) = b.page("seed", "default", "note");
+    b.page("inv-a", "default", "note");
+    b.link("seed", "inv-a", "invested_in", "markdown");
+
+    let mut tx = b.kv.begin_write().unwrap();
+    tx.put(&keys::page_id(seed), b"no-such-page-record-key")
+        .unwrap();
+    tx.commit().unwrap();
+
+    let options = FanoutOptions {
+        link_types: Some(vec!["invested_in".into()]),
+        direction: Some("out".into()),
+        depth: 1,
+        limit: 50,
+        ..FanoutOptions::default()
+    };
+    let error = b
+        .store
+        .relational_fanout(&["seed".into()], &options)
+        .expect_err("a seed page whose id key points at no record is refused");
+    assert_eq!(error.code, STORE_CORRUPT);
+    assert!(
+        error.message.contains(&format!("id {seed}")),
+        "the message names the seed id {seed}: {}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("missing its id key"),
+        "the id key exists, so the message must not say it is missing: {}",
+        error.message
+    );
+}
+
 #[test]
 fn relational_chain_hop_orients_edges() {
     let b = Brain::new("lq-chain");
@@ -785,6 +862,83 @@ fn search_reads_supersede_probe_and_slugs() {
         )
         .unwrap();
     assert!(elsewhere.is_empty());
+
+    // GST-6937: superseding_page_edges returns typed edges with distinct (link_source, origin_page_id) rows,
+    // excludes self-edges, and matches superseding_page_slugs visibility (chunk fence lives on chunk hydration).
+    b.link("stale", "stale", "supersedes", "manual");
+    b.link("canon-a", "stale", "supersedes", "frontmatter");
+    let edges_open = b
+        .store
+        .superseding_page_edges(
+            &[stale],
+            &GraphScope {
+                scoped: true,
+                ..GraphScope::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        strings(&edges_open, "by_slug"),
+        vec!["canon-a", "canon-a", "canon-z"]
+    );
+    assert_eq!(
+        strings(&edges_open, "link_source"),
+        vec!["frontmatter", "manual", "manual"]
+    );
+
+    let slugs_open = b
+        .store
+        .superseding_page_slugs(
+            &[stale],
+            &GraphScope {
+                scoped: true,
+                ..GraphScope::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(strings(&slugs_open, "by_slug"), vec!["canon-a", "canon-z"]);
+}
+
+#[test]
+fn search_reads_superseding_page_slugs_ignores_self_edges() {
+    let b = Brain::new("lq-supersede-self");
+    let (solo, _) = b.page("solo-current", "default", "note");
+    let (replaced, _) = b.page("replaced-with-self", "default", "note");
+    b.page("distinct-canon", "default", "note");
+    b.link("solo-current", "solo-current", "supersedes", "manual");
+    b.link(
+        "replaced-with-self",
+        "replaced-with-self",
+        "supersedes",
+        "manual",
+    );
+    b.link(
+        "distinct-canon",
+        "replaced-with-self",
+        "supersedes",
+        "manual",
+    );
+
+    let open = b
+        .store
+        .superseding_page_slugs(&[solo, replaced], &GraphScope::default())
+        .unwrap();
+    assert_eq!(
+        open,
+        vec![json!({"to_page_id": replaced, "by_slug": "distinct-canon"})]
+    );
+    let scoped = b
+        .store
+        .superseding_page_slugs(
+            &[solo, replaced],
+            &GraphScope {
+                scoped: true,
+                source_id: Some("default".into()),
+                ..GraphScope::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scoped, open);
 }
 
 /// A private page hidden by the page policy removes itself and every edge it takes part in from
@@ -1138,16 +1292,16 @@ fn long_page_sizes_count_served_bodies_in_characters_and_bytes() {
     assert_eq!(
         sizes(true, default_scope.clone()),
         json!([
-            { "id": euro, "chars": 2 + 21 + 2, "bytes": 2 + 21 + 4 },
             { "id": spaces, "chars": 5, "bytes": 6 },
+            { "id": euro, "chars": 2 + 21 + 2, "bytes": 2 + 21 + 4 },
             { "id": nbsp, "chars": 21 + 1, "bytes": 21 + 2 },
         ])
     );
     assert_eq!(
         sizes(false, default_scope),
         json!([
-            { "id": euro, "chars": 2, "bytes": 2 + 4 },
             { "id": spaces, "chars": 5, "bytes": 6 + 3 },
+            { "id": euro, "chars": 2, "bytes": 2 + 4 },
             { "id": nbsp, "chars": 0, "bytes": 2 },
         ])
     );

@@ -44,6 +44,7 @@ export const DEGRADED_STAGE_GUIDANCE: Readonly<Record<RecallStage, StageGuidance
   vector_arm_failed: { why: 'the vector retrieval arm failed', fix: 'doctor' },
   keyword_arm_failed: { why: 'the keyword retrieval arm failed', fix: 'doctor' },
   supersede_check_failed: { why: 'the check for pages a newer page replaced failed, so results may include outdated pages that are neither flagged superseded nor ranked below their replacement; if currency matters, repeat the call', fix: 'doctor' },
+  supersede_chain_truncated: { why: 'the supersession graph exceeded the bounded hop or visited-node limit, so multi-hop promotion stopped fail-closed and results may not include deeper replacement pages', fix: null },
   title_arm_failed: { why: 'the title retrieval arm failed', fix: 'doctor' },
   entity_lookup_failed: { why: 'the page lookup for this name failed, so "not found" cannot be told from a lookup that did not run; that is not evidence the entity is absent', fix: 'doctor' },
   budget_dropped_all: { why: 'the token budget dropped every result; raise the budget parameter to see them', fix: null },
@@ -346,6 +347,37 @@ export function degradedDedupNotice(cfg?: GBrainConfig | null): Notice {
     kind: 'info',
     why: 'No embedding provider is configured, so remember detects only exact duplicates; a near-duplicate phrasing of an existing fact inserts a second fact. Recall first when unsure whether a fact is already saved.',
     ...(fix?.consent.length ? { fix } : {}),
+  };
+}
+
+/**
+ * #11411: remember saved a fact while an active matching or near-identical claim
+ * already exists on another entity in the same source. Non-blocking info notice;
+ * interpolates fact ids and entity slugs only, never raw fact text.
+ */
+export function crossEntityDuplicateNotice(opts: {
+  sourceId: string;
+  savedId: string | number;
+  savedEntity: string | null;
+  matches: ReadonlyArray<{ id: number; entitySlug: string | null; match: 'exact' | 'near_duplicate'; withdrawalCoversSurvivor?: boolean }>;
+}): Notice {
+  const first = opts.matches[0]!;
+  const formatMatch = (m: { id: number; entitySlug: string | null }) =>
+    `fact #${m.id} (${m.entitySlug ?? 'no entity'})`;
+  const list = opts.matches.slice(0, 3).map(formatMatch).join(', ');
+  const extra = opts.matches.length > 3 ? ` (+${opts.matches.length - 3} more)` : '';
+  const savedLabel = opts.savedEntity ?? 'no entity';
+  const kindLabel = opts.matches.every(m => m.match === 'exact') ? 'matching' : 'near-identical';
+  const unsafeForget = opts.matches.some(m => m.withdrawalCoversSurvivor === true || (m.match === 'exact' && (!m.entitySlug || !opts.savedEntity)));
+  const actionHint = unsafeForget
+    ? 'Keep both if they belong to separate subjects; do not run forget(id) on this exact match because its withdrawal subject also covers the other copy and would expire both.'
+    : 'Keep both if they belong to separate subjects, or retire a duplicate with forget(id) (replaces applies only within the same entity).';
+  const dedupeKey = [opts.sourceId, String(opts.savedId), String(first.id)].join('\0');
+  return {
+    code: 'cross_entity_duplicate',
+    kind: 'info',
+    dedupe_key: dedupeKey,
+    why: `Fact #${opts.savedId} was saved on ${savedLabel}, and an active ${kindLabel} claim already exists on another entity: ${list}${extra}. ${actionHint}`,
   };
 }
 

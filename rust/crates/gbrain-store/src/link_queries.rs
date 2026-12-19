@@ -37,7 +37,9 @@
 use crate::Store;
 use crate::chunks::{in_live_body, read_chunks, read_segment_view, segmented};
 use crate::env::iso;
-use crate::error::{INVALID_ARGUMENT, INVALID_STATE, REVISION_CONFLICT, Result, StoreError};
+use crate::error::{
+    INVALID_ARGUMENT, INVALID_STATE, REVISION_CONFLICT, Result, STORE_CORRUPT, StoreError,
+};
 use crate::facts::{OwnerOnlyCache, PrivacyPolicy, page_hidden};
 use crate::generations::needs_rederive::page_marked;
 use crate::keys;
@@ -308,6 +310,19 @@ struct Pages<'a> {
     owner_only: OwnerOnlyCache,
 }
 
+/// The page a walk row stands on. A seed comes from the page records and every later step was read
+/// by id, so a miss means the id does not resolve to a page record (no id key, or an id key that
+/// points at a record nothing holds): a damaged or old store, refused as corrupt. Storage errors
+/// propagate unchanged.
+fn walked_page(pages: &mut Pages<'_>, id: u64) -> Result<Rc<PageRecord>> {
+    pages.get(id)?.ok_or_else(|| {
+        StoreError::new(
+            STORE_CORRUPT,
+            format!("the walked page for id {id} cannot be resolved by id"),
+        )
+    })
+}
+
 impl<'a> Pages<'a> {
     fn new(read: &'a dyn KvRead) -> Self {
         Pages {
@@ -351,6 +366,7 @@ impl<'a> Pages<'a> {
         if !scope.trust()?.admits(self.read, "pages", page.id, tier)? {
             return Ok(false);
         }
+
         if !live {
             return Ok(true);
         }
@@ -632,13 +648,39 @@ fn row_identity(row: &LinkBatchInput) -> Identity {
     )
 }
 
+/// JavaScript `String.prototype.trim`: WhiteSpace plus LineTerminator. This keeps U+FEFF out of
+/// the result and leaves U+0085 in, which is the opposite of `str::trim`.
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\u{0009}'..='\u{000D}'
+                | '\u{0020}'
+                | '\u{00A0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+        )
+    })
+}
+
+/// `value.trim().toLowerCase()` as JavaScript computes it.
+fn js_trim_lowercase(s: &str) -> String {
+    js_trim(s).to_lowercase()
+}
+
 /// Exact parity with `isAttendanceOriginPage` in `src/core/attendance-extraction.ts`.
 fn is_attendance_origin_page(
     page_type: &str,
     slug: &str,
     frontmatter: &serde_json::Map<String, Value>,
 ) -> bool {
-    let pt = page_type.trim().to_ascii_lowercase();
+    let pt = js_trim_lowercase(page_type);
     if matches!(
         pt.as_str(),
         "meeting" | "transcript" | "conversation" | "call"
@@ -647,7 +689,7 @@ fn is_attendance_origin_page(
     }
     let is_meeting_or_transcript = |s: &str| {
         matches!(
-            s.trim().to_ascii_lowercase().as_str(),
+            js_trim_lowercase(s).as_str(),
             "meeting" | "transcript" | "call"
         )
     };
@@ -1343,9 +1385,9 @@ impl Store {
 
     /// `supersedingPageSlugs(ids, policy?)`: the distinct `[{ to_page_id, by_slug }]` rows of
     /// the SQL, ordered by page id, then slug in byte order (PGLite's `Unique` over a sort, under
-    /// the C collation). A row is a `supersedes` link to a listed page from a page that is not
-    /// soft-deleted and is in the same source. With a policy (`scope.scoped`), both pages pass the
-    /// live read filter and the link's origin page, when it has one, passes it too. The
+    /// the C collation). A row is a `supersedes` link to a listed page from a distinct page that
+    /// is not soft-deleted and is in the same source. With a policy (`scope.scoped`), both pages
+    /// pass the live read filter and the link's origin page, when it has one, passes it too. The
     /// TypeScript member keeps the first row per page.
     pub fn superseding_page_slugs(&self, ids: &[u64], scope: &GraphScope) -> Result<Vec<Value>> {
         let read = self.read()?;
@@ -1357,7 +1399,10 @@ impl Store {
                 continue;
             };
             for link in in_links(&*read, to.id)? {
-                if link.link_type != SUPERSEDES || link.touches_marked_page(&*read)? {
+                if link.link_type != SUPERSEDES
+                    || link.from_page_id == link.to_page_id
+                    || link.touches_marked_page(&*read)?
+                {
                     continue;
                 }
                 let Some(from) = pages.readable(link.from_page_id, scope, scope.scoped)? else {
@@ -1376,6 +1421,63 @@ impl Store {
             .into_iter()
             .map(|(to, slug)| json!({"to_page_id": to, "by_slug": slug}))
             .collect())
+    }
+
+    /// `supersedingPageEdges(ids, policy?)`: visible same-source `supersedes` edges targeting
+    /// `ids`, with provenance, trust tiers and timestamps for bounded multi-hop chain resolution
+    /// (GST-6937). Ordered by `(to_page_id, by_slug, from_page_id)` matching the SQL statement.
+    pub fn superseding_page_edges(&self, ids: &[u64], scope: &GraphScope) -> Result<Vec<Value>> {
+        let read = self.read()?;
+        let mut pages = Pages::new(&*read);
+        type SupersedingEdgeKey = (u64, String, u64, Option<String>, Option<u64>);
+        let mut rows: BTreeMap<SupersedingEdgeKey, Value> = BTreeMap::new();
+        let targets: BTreeSet<u64> = ids.iter().copied().collect();
+        let live = scope.scoped;
+        for &to_id in &targets {
+            let Some(to) = pages.readable(to_id, scope, live)? else {
+                continue;
+            };
+            for link in in_links(&*read, to.id)? {
+                if link.link_type != SUPERSEDES
+                    || link.from_page_id == link.to_page_id
+                    || link.touches_marked_page(&*read)?
+                {
+                    continue;
+                }
+                let Some(from) = pages.readable(link.from_page_id, scope, live)? else {
+                    continue;
+                };
+                if from.deleted_at_us.is_some() || from.source_id != to.source_id {
+                    continue;
+                }
+                if live && !pages.origin_ok(&link, scope)? {
+                    continue;
+                }
+                rows.entry((
+                    to.id,
+                    from.slug.clone(),
+                    from.id,
+                    link.link_source.clone(),
+                    link.origin_page_id,
+                ))
+                .or_insert_with(|| {
+                    json!({
+                        "to_page_id": to.id,
+                        "from_page_id": from.id,
+                        "by_slug": from.slug,
+                        "source_id": from.source_id,
+                        "link_source": link.link_source,
+                        "origin_page_id": link.origin_page_id,
+                        "effective_date": from.effective_date_us.map(iso),
+                        "updated_at": iso(from.updated_at_us),
+                        "created_at": iso(from.created_at_us),
+                        "from_trust_tier": from.trust_tier,
+                        "to_trust_tier": to.trust_tier,
+                    })
+                });
+            }
+        }
+        Ok(rows.into_values().collect())
     }
 
     /// `pagesLinkingTo(fromIds, toIds)`: the distinct ids among `fromIds` with a ranking link
@@ -1512,7 +1614,7 @@ impl Store {
         let mut incident: HashMap<u64, Vec<LinkRecord>> = HashMap::new();
         while let Some(row) = stack.pop() {
             if row.depth > 0 {
-                let page = pages.get(row.id)?.expect("walked page exists");
+                let page = walked_page(&mut pages, row.id)?;
                 let node = nodes.entry(row.id).or_insert_with(|| FanoutNode {
                     source_id: page.source_id.clone(),
                     slug: page.slug.clone(),
@@ -1537,7 +1639,7 @@ impl Store {
             if row.depth >= options.depth {
                 continue;
             }
-            let w = pages.get(row.id)?.expect("walked page exists");
+            let w = walked_page(&mut pages, row.id)?;
             let links = match incident.get(&row.id) {
                 Some(links) => links.clone(),
                 None => {
@@ -1912,5 +2014,53 @@ mod tests {
             ..GraphScope::default()
         };
         assert!(ids.source_ok("b") && !ids.source_ok("a"));
+    }
+
+    fn origin(page_type: &str, subtype: &str) -> bool {
+        let mut frontmatter = serde_json::Map::new();
+        frontmatter.insert("subtype".into(), Value::String(subtype.into()));
+        is_attendance_origin_page(page_type, "sources/x", &frontmatter)
+    }
+
+    #[test]
+    fn js_trim_removes_exactly_the_javascript_whitespace_set() {
+        for c in [
+            '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{00A0}',
+            '\u{1680}', '\u{2000}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}',
+            '\u{3000}', '\u{FEFF}',
+        ] {
+            assert_eq!(
+                js_trim(&format!("{c}x{c}")),
+                "x",
+                "U+{:04X} is trimmed",
+                c as u32
+            );
+        }
+        // U+0085 and U+180E are not JavaScript whitespace, U+200B is a zero-width space.
+        for c in ['\u{0085}', '\u{180E}', '\u{200B}'] {
+            let kept = format!("{c}x{c}");
+            assert_eq!(js_trim(&kept), kept, "U+{:04X} is kept", c as u32);
+        }
+    }
+
+    #[test]
+    fn attendance_origin_trims_and_lowercases_like_javascript() {
+        assert!(origin("source", "meeting"));
+        assert!(origin("source", " \u{FEFF}Meeting\u{FEFF} "));
+        assert!(origin("source", "\u{00A0}TRANSCRIPT\u{2028}"));
+        assert!(origin("\u{FEFF}Meeting", ""));
+        assert!(!origin("source", "\u{0085}meeting"));
+        assert!(!origin("source", "meeting\u{0085}"));
+        assert!(!origin("\u{0085}meeting", ""));
+        // U+0130 lowercases to "i" plus a combining dot, which is not an ASCII "i".
+        assert!(!origin("source", "transcr\u{0130}pt"));
+        // The slug check stays ASCII, as in TypeScript.
+        let none = serde_json::Map::new();
+        assert!(is_attendance_origin_page("source", "Meetings/x", &none));
+        assert!(!is_attendance_origin_page(
+            "source",
+            "meetings\u{0130}/x",
+            &none
+        ));
     }
 }

@@ -90,6 +90,8 @@ export interface PassLevelInput {
   onProgress?: () => void;
   /** Throws once the pass must stop (a job deadline, a lost drain lease): checked at the read's pauses and while its origin history walk runs. */
   assertActive?: () => void;
+  /** Cancels in-flight Git streams and Postgres snapshot reads immediately when the caller aborts. */
+  signal?: AbortSignal;
   /** The conversion apply's strict passes (SyncOpts.conversionBinding, persistence/git-conversion.ts): the only Git verdicts that may replace a database version. */
   conversion?: ConversionBinding;
 }
@@ -181,7 +183,7 @@ class MatchedPath implements ShadowPath {
   /** Whether `state` is the one `state` would rebuild for a page at `revision`. */
   static fits(state: SyncPathState, revision: string | null, shared: MatchedPath['shared']): revision is string {
     return revision !== null && state.mode === shared.mode && state.fullObligation === shared.fullObligation && state.level !== null && state.present
-      && state.diskOid === null && state.levelSha256 === null && !state.published && state.attested === null && state.hold === null && state.marker === null
+      && state.diskOid === null && state.levelSha256 === null && !state.published && state.attested === null && state.hold === null && !state.retried && state.marker === null
       && state.baseline === null && !state.spelling && !state.episodeUnsatisfied && !state.keepDb && !state.openWork
       && state.page?.live === true && state.page.revision === revision && state.page.originMatches
       && state.record?.revision === revision && state.record.parserSame && state.record.blobOids.length <= 2 && state.record.blobOids.length > 0
@@ -233,13 +235,13 @@ function reusableMatched(prior: ShadowPath[], unchanged: (entry: MatchedPath) =>
  * verdicts come from its page and the key.
  */
 function matchedUnchanged(level: { pages: PageTable; tree: Map<string, GitTreeEntry>; byOrigin: Map<string, number>; claimants: Map<string, number[]>; changed: Set<string>;
-  holds: Map<string, unknown>; markers: Map<string, unknown>; open: { pageIds: Set<number>; origins: Set<string> }; indexDelta: Map<string, unknown> | null;
+  holds: Map<string, unknown>; retried: ReadonlySet<string>; markers: Map<string, unknown>; open: { pageIds: Set<number>; origins: Set<string> }; indexDelta: Map<string, unknown> | null;
   spelled: (path: string) => boolean; originOf: (path: string) => string }): (entry: MatchedPath) => boolean {
   return entry => {
     const path = entry.path, at = level.byOrigin.get(path);
     if (at === undefined || Number(level.pages.id[at]) !== entry.pageId || level.pages.attested.has(at) || level.claimants.has(path) || level.changed.has(path)) return false;
     if (level.tree.get(path)?.oid !== entry.levelOid || entry.treeOid !== entry.levelOid) return false;
-    if (level.holds.has(path) || level.indexDelta?.has(path) || level.spelled(path) || level.open.pageIds.has(entry.pageId!)) return false;
+    if (level.holds.has(path) || level.retried.has(path) || level.indexDelta?.has(path) || level.spelled(path) || level.open.pageIds.has(entry.pageId!)) return false;
     if (!level.markers.size && !level.open.origins.size) return true;
     const origin = level.originOf(path);
     return !level.markers.has(origin) && !level.open.origins.has(origin);
@@ -384,14 +386,16 @@ type Exec = Pick<BrainEngine, 'executeRaw'>;
  * Runs `fn` over the round's database reads: one `REPEATABLE READ, READ ONLY` snapshot on Postgres; on PGLite (one
  * connection, one transaction at a time) each statement runs on its own so writers and lease renewals interleave.
  */
-async function withRoundSnapshot<T>(engine: BrainEngine, fn: (exec: Exec) => Promise<T>): Promise<T> {
+async function withRoundSnapshot<T>(engine: BrainEngine, fn: (exec: Exec) => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (engine.kind === 'pglite') return fn(engine);
   return engine.transaction(async tx => {
-    const isolation = tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const read = fn(tx);
+    const exec = tx.executeRaw.bind(tx);
+    const fencedTx: Exec = signal ? { executeRaw: (q, p, o) => exec(q, p, { ...o, signal: o?.signal ? AbortSignal.any([o.signal, signal]) : signal }) } : tx;
+    const isolation = fencedTx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const read = fn(fencedTx);
     try { await isolation; } catch (error) { read.catch(() => undefined); throw error; }
     return read;
-  });
+  }, signal ? { signal } : undefined);
 }
 
 /**
@@ -660,11 +664,11 @@ export async function workingIdleChange(context: Pick<ManagedSyncContext, 'root'
 }
 
 /** Working mode's `U`: untracked, not ignored files (index and exclude files only; no worktree conversion). */
-async function readUntracked(gitRoot: string, scope: string): Promise<string[]> {
+async function readUntracked(gitRoot: string, scope: string, signal?: AbortSignal): Promise<string[]> {
   const paths: string[] = [];
   const splitter = new NulRecordSplitter();
   const result = await hardenedGitStream(gitRoot, ['ls-files', '-z', '--others', '--exclude-standard', '--', scope === '' ? '.' : scope],
-    { timeoutMs: 120_000, onChunk: chunk => { for (const record of splitter.push(chunk)) paths.push(record.toString('utf8')); } });
+    { timeoutMs: 120_000, ...(signal ? { signal } : {}), onChunk: chunk => { for (const record of splitter.push(chunk)) paths.push(record.toString('utf8')); } });
   if (!hardenedStreamComplete(result) || !splitter.atRecordBoundary) throw new Error('git ls-files --others did not finish a complete read');
   return paths;
 }
@@ -761,13 +765,12 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
   if (cache) { cache.classified = undefined; cache.domain = undefined; }
   let treeReuse: TreeReuse | undefined;
   // The tree's ':' paths (#5032) are kept apart: they are refused, never part of the level.
+  const passSignal = input.pass?.signal;
   const eligibleTree = async (): Promise<{ tree: Map<string, GitTreeEntry>; colon: string[] }> => {
     if (cache?.tree?.key === treeKey) return cache.tree;
     if (cache) cache.tree = undefined;
-    const { tree, colon, reuse } = await eligibleListing(gitRoot, head, scope, { key: [sourceId, incarnation], canonical: strict ? 'git' : 'mixed', allowed: input.pass?.levelReuse === true, step, eligible,
-      prime: listing => levelMetafiles.primeTree(listing) });
-    treeReuse = reuse;
-    if (cache) cache.tree = { key: treeKey, tree, colon };
+    const { tree, colon, reuse } = await eligibleListing(gitRoot, head, scope, { key: [sourceId, incarnation], canonical: strict ? 'git' : 'mixed', allowed: input.pass?.levelReuse === true, step, eligible, signal: passSignal, prime: listing => levelMetafiles.primeTree(listing) });
+    treeReuse = reuse; if (cache) cache.tree = { key: treeKey, tree, colon };
     return { tree, colon };
   };
   // The Git level, the database snapshot and the holds are independent reads: they overlap, so each key times its own
@@ -777,11 +780,11 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
   const [gitLevel, snapshot, held] = await Promise.all([
     // Working mode reads the whole index (its paths join the domain); committed mode only where it differs from T, read
     // after T so the two are never held whole together.
-    Promise.all([timed('T', eligibleTree).then(async ({ tree, colon }) => ({ tree, colon, indexDelta: mode === 'committed' ? await timed('X', () => readIndexDelta(gitRoot, tree, step)) : null })),
-      mode === 'working' ? timed('X', () => readIndexLevel(gitRoot, step)) : Promise.resolve(new Map<string, GitIndexEntry>()),
-      timed('U', async () => (mode === 'working' ? (await readUntracked(gitRoot, scope)).filter(eligible) : []))]),
+    Promise.all([timed('T', eligibleTree).then(async ({ tree, colon }) => ({ tree, colon, indexDelta: mode === 'committed' ? await timed('X', () => readIndexDelta(gitRoot, tree, step, passSignal)) : null })),
+      mode === 'working' ? timed('X', () => readIndexLevel(gitRoot, step, passSignal)) : Promise.resolve(new Map<string, GitIndexEntry>()),
+      timed('U', async () => (mode === 'working' ? (await readUntracked(gitRoot, scope, passSignal)).filter(eligible) : []))]),
     // Issued together, the snapshot's statements pipeline on its one connection (PGLite runs them in turn).
-    timed('I⋈P', () => readRoundSnapshot(engine, { kind: engineKind, sourceId, incarnation, worktreeId: context.binding.worktree_id, parser: syncImportParser(pack?.identity ?? null), step,
+    timed('I⋈P', () => readRoundSnapshot(engine, { kind: engineKind, sourceId, incarnation, worktreeId: context.binding.worktree_id, parser: syncImportParser(pack?.identity ?? null), step, signal: passSignal,
       reuse: cache && input.pass?.passId ? { cache, passId: input.pass.passId, recorded: input.pass.recorded, working: mode === 'working', head } : undefined }, timed)),
     timed('H', () => readLevelHolds(engine, sourceId, incarnation, input.pass?.retryConsumed)),
   ]);
@@ -806,7 +809,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
   const { holds, retry } = held;
   const toGit = (holdPath: string) => (scope ? `${scope}/${holdPath}` : holdPath);
   const holdByGitPath = new Map<string, GitHoldRecord>(holds.map(hold => [toGit(hold.path), hold]));
-  const moved = new Set(held.moved.map(toGit));
+  const moved = new Set(held.moved.map(toGit)), retryGitPaths = new Set([...retry].map(toGit));
 
   t = timer();
   const pages = snapshot.pages, keyOf = (i: number) => gitPathOf(pageOrigin(pages.sourcePath[i]!, pages.slug[i]!));
@@ -876,7 +879,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     const recordBlobOids = row ? pages.oids(at, level) : [];
     const proof = row ? pages.attested.get(at) : undefined;
     const attested = proof && (proof.arm1 || proof.hash) ? { hash: proof.hash ?? null, arm1: proof.arm1 === true } : null;
-    const hold = holdByGitPath.get(path);
+    const hold = holdByGitPath.get(path), retried = retryGitPaths.has(path);
     const marker = markers.get(origin) ?? null;
     const deletion = !row && !marker && level !== null ? legacyDeletions.get(path) : undefined;
     const virtualMarker: SyncPathState['marker'] = deletion ? { kind: 'legacy', blobOids: [level!], deletion } : null;
@@ -889,7 +892,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
       record: record ? { blobOids: recordBlobOids, revision: recordRevision != null ? String(recordRevision) : null, parserSame: sameParser(pages.parserOf(at!), fp(path)) } : null,
       attested, levelSha256: probe?.rawSha256 ?? null,
       published: !!attested?.hash && probe?.rawSha256 === attested.hash,
-      hold: hold ? { atLevel: holdAtLevel(hold, level, probe?.rawSha256 ?? null) && !moved.has(path), rescreenDue: holdRescreenDue(hold, retry.has(hold.path)), retried: retry.has(hold.path), ...(unscreenedDrift(hold) ? { unscreened: true } : {}), ...(hold.code === 'file_drift' && fileDriftSide(hold.meta) === 'deleted' ? { deletionSide: true } : {}), ...(moved.has(path) ? { moved: true } : retry.has(hold.path) && !holdRescreenDue(hold, false) ? { retryOnly: true } : {}) } : null,
+      hold: hold ? { atLevel: holdAtLevel(hold, level, probe?.rawSha256 ?? null) && !moved.has(path), rescreenDue: holdRescreenDue(hold, retried), retried, ...(unscreenedDrift(hold) ? { unscreened: true } : {}), ...(hold.code === 'file_drift' && fileDriftSide(hold.meta) === 'deleted' ? { deletionSide: true } : {}), ...(moved.has(path) ? { moved: true } : retried && !holdRescreenDue(hold, false) ? { retryOnly: true } : {}) } : null, ...(retried ? { retried: true as const } : {}),
       marker: marker ?? virtualMarker, baseline: needsBaseline ? baselineOf(path) : null,
       spelling: legacySpelling.has(path) ? 'legacy' : twins.has(path),
       episodeUnsatisfied: input.pass ? !!input.pass.episodeFullId && live && (record ? pages.fullEpisode[at!] : undefined) !== input.pass.episodeFullId
@@ -915,7 +918,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
     : new Map<string, string>();
 
   const classifiedKey = JSON.stringify([treeKey, mode, strict, input.pass?.episodeFullId ?? null, input.full === true, mirror, keepDbPrefixes, storage?.db_only ?? [], dbOnlyUnknown, pack?.identity ?? null, baselineCommit, !!input.pass?.bootstrap, [...colonRefused].sort()]);
-  const reuse = snapshot.changed && priorClassified?.key === classifiedKey ? reusableMatched(priorClassified.paths, matchedUnchanged({ pages, tree, byOrigin, claimants, holds: holdByGitPath, markers, open,
+  const reuse = snapshot.changed && priorClassified?.key === classifiedKey ? reusableMatched(priorClassified.paths, matchedUnchanged({ pages, tree, byOrigin, claimants, holds: holdByGitPath, retried: retryGitPaths, markers, open,
     changed: confirmChangedPaths(pages, snapshot.changed, (sourcePath, slug) => gitPathOf(pageOrigin(sourcePath, slug))), indexDelta, spelled: path => twins.has(path) || legacySpelling.has(path), originOf })) : null;
   // A round that reuses nothing lets the previous round's paths go before it builds its own: one level held, not two.
   if (!reuse) priorClassified = undefined;
@@ -928,7 +931,7 @@ export async function readShadowLevel(engine: BrainEngine, input: { sourceId: st
   // The cached claims stay whole for the next round. A narrowed round classifies again the paths whose entry `matchedUnchanged`
   // can fail on (`again`, and the entries `keptUnread` refuses); every other entry of the previous round stays as it is.
   const keepClaims = !!cache && mode === 'committed';
-  const walk = narrow === 'taken' && reuse ? narrowedWalk(priorClassified!.paths, domain, new Set([...levelD.touched!, ...claimants.keys(), ...holdByGitPath.keys(), ...indexDelta?.keys() ?? [],
+  const walk = narrow === 'taken' && reuse ? narrowedWalk(priorClassified!.paths, domain, new Set([...levelD.touched!, ...claimants.keys(), ...holdByGitPath.keys(), ...retryGitPaths, ...indexDelta?.keys() ?? [],
     ...twins, ...legacySpelling, ...[...pages.attested.keys()].map(keyOf)]), keptUnread(open, markers, originOf)) : await sortYielding([...domain], step);
   for (const item of walk) {
     if (step.due()) await step.pause();
@@ -1021,9 +1024,9 @@ function scopedPageOrigin(recorded: string, slug: string, originScope: SyncOrigi
 
 /** The level's settings, one round trip each and all in flight together; null for a company-brain source. */
 /** `T`'s eligible entries and its ':' paths (#5032: refused, never part of the level), walked from the listing the last pass may have kept (sync-tree-reuse.ts). */
-async function eligibleListing(gitRoot: string, head: string, scope: string, opts: { key: string[]; canonical: string; allowed: boolean; step: LoopYield; eligible: (path: string) => boolean;
+async function eligibleListing(gitRoot: string, head: string, scope: string, opts: { key: string[]; canonical: string; allowed: boolean; step: LoopYield; eligible: (path: string) => boolean; signal?: AbortSignal;
   prime: (listing: Map<string, GitTreeEntry>) => Map<string, GitTreeEntry> }): Promise<{ tree: Map<string, GitTreeEntry>; colon: string[]; reuse: TreeReuse }> {
-  const listed = await readTreeLevelReusing(gitRoot, head, scope, { key: opts.key, canonical: opts.canonical, allowed: opts.allowed, shared: opts.step });
+  const listed = await readTreeLevelReusing(gitRoot, head, scope, { key: opts.key, canonical: opts.canonical, allowed: opts.allowed, shared: opts.step, signal: opts.signal });
   const tree = new Map<string, GitTreeEntry>(), colon: string[] = [];
   for (const [path, entry] of opts.prime(listed.tree)) {
     if (isWindowsColonTarget(path)) colon.push(path);
@@ -1066,7 +1069,7 @@ const confirmGuard = <T>(read: Promise<T>) => read.catch((error: unknown) => { t
  * same key reuses the last `I⋈P` when sync-pass-confirm.ts proves it (else reads it whole). The proof never throws: a
  * failed mark, proof or delta read reads the round again, whole and unmarked.
  */
-async function readRoundSnapshot(engine: BrainEngine, input: { kind: 'postgres' | 'pglite'; sourceId: string; incarnation: string; worktreeId: string; parser: SyncImportParser; step: LoopYield;
+async function readRoundSnapshot(engine: BrainEngine, input: { kind: 'postgres' | 'pglite'; sourceId: string; incarnation: string; worktreeId: string; parser: SyncImportParser; step: LoopYield; signal?: AbortSignal;
   reuse?: { cache: PassLevelCache; passId: string; recorded?: ReadonlySet<number>; working: boolean; head: string } }, timed: <T>(key: string, read: () => Promise<T>) => Promise<T>) {
   const { kind, sourceId, incarnation, worktreeId, reuse } = input;
   // Reused at the same worktree and parser, in committed mode: working mode always reads `I⋈P` whole. A pass's own round at the same
@@ -1102,7 +1105,7 @@ async function readRoundSnapshot(engine: BrainEngine, input: { kind: 'postgres' 
     const confirm = confirmed?.confirm ?? unkeyed;
     return { pages: read!.pages, open: work, markers, passRow, statements: read!.statements + work.statements + 2 + (marked ? 1 : proof ? (kind === 'postgres' ? 6 : 1) : 0), ...(confirm ? { confirm } : {}),
       ...(confirmed?.read ? { changed: confirmed.changed } : {}) };
-  });
+  }, input.signal);
   if (!reuse || reuse.working) return round(false);
   try { return await round(true); } catch (error) {
     if (!(error instanceof ConfirmFailure)) throw error;

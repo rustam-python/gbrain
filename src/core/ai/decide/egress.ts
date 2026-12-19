@@ -19,7 +19,9 @@
  * visibility check and denied sources are refused as always.
  */
 import type { BrainEngine } from '../../engine.ts';
-import { privatePagesFilterFragment } from '../../search/private-visibility.ts';
+import { withEngineScope } from '../../engine-scope.ts';
+import { recordSchemaVersionIfKnown, schemaVersionSeen } from '../../migrate-pending.ts';
+import { privatePagesFilterFragment, withoutCallerAccess } from '../../search/private-visibility.ts';
 import type { DecideConfig } from './config.ts';
 import { SLOT_SPECS } from './slots.ts';
 import type { DecideQuestion, DecideSlot, EvidenceItem } from './types.ts';
@@ -42,17 +44,38 @@ function provenanceMissing(item: EvidenceItem): boolean {
 
 /** Visible (non-private) page keys among `items`, by one query. */
 async function visiblePages(engine: BrainEngine, items: EvidenceItem[]): Promise<Set<string>> {
-  const pairs = items.filter((i) => i.class === 'candidates' && i.slug);
-  if (pairs.length === 0) return new Set();
-  const sources = pairs.map((i) => i.source_id ?? 'default');
-  const slugs = pairs.map((i) => i.slug!);
-  const rows = await engine.executeRaw<{ source_id: string; slug: string }>(
-    `SELECT p.source_id, p.slug FROM pages p
-       JOIN unnest($1::text[], $2::text[]) AS want(source_id, slug) ON want.source_id = p.source_id AND want.slug = p.slug
-      WHERE p.deleted_at IS NULL AND ${privatePagesFilterFragment('p')}`,
-    [sources, slugs],
-  );
-  return new Set(rows.map((r) => `${r.source_id}\u0000${r.slug}`));
+  const sources: string[] = [];
+  const slugs: string[] = [];
+  const seen = new Set<string>();
+  const add = (src: string, slug: string) => {
+    const key = `${src}\u0000${slug}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push(src);
+    slugs.push(slug);
+  };
+  for (const item of items) {
+    if (item.class !== 'candidates' || !item.slug) continue;
+    const src = item.source_id ?? 'default';
+    add(src, item.slug);
+    if (item.extra_slugs) {
+      for (const extra of item.extra_slugs) {
+        if (extra) add(src, extra);
+      }
+    }
+  }
+  if (slugs.length === 0) return new Set();
+  if (schemaVersionSeen(engine) === undefined) await recordSchemaVersionIfKnown(engine);
+  return withEngineScope(engine, async () => {
+    const predicate = withoutCallerAccess(() => privatePagesFilterFragment('p'));
+    const rows = await engine.executeRaw<{ source_id: string; slug: string }>(
+      `SELECT p.source_id, p.slug FROM pages p
+         JOIN unnest($1::text[], $2::text[]) AS want(source_id, slug) ON want.source_id = p.source_id AND want.slug = p.slug
+        WHERE p.deleted_at IS NULL AND ${predicate}`,
+      [sources, slugs],
+    );
+    return new Set(rows.map((r) => `${r.source_id}\u0000${r.slug}`));
+  });
 }
 
 export async function checkEgress(
@@ -91,7 +114,14 @@ export async function checkEgress(
     if (item.class === 'facts') return item.visibility === 'world' ? undefined : 'egress_private_denied';
     if (item.class === 'candidates') {
       if (pageCheckFailed) return 'egress_private_denied';
-      return visible.has(`${item.source_id ?? 'default'}\u0000${item.slug}`) ? undefined : 'egress_private_denied';
+      const src = item.source_id ?? 'default';
+      if (!visible.has(`${src}\u0000${item.slug}`)) return 'egress_private_denied';
+      if (item.extra_slugs) {
+        for (const extra of item.extra_slugs) {
+          if (!extra || !visible.has(`${src}\u0000${extra}`)) return 'egress_private_denied';
+        }
+      }
+      return undefined;
     }
     return undefined;
   };
