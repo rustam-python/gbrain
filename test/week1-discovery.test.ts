@@ -526,7 +526,9 @@ describe('WEEK1-282641 contextual discovery after a week', () => {
 
     const runCli = (args: string[]) => spawnSync('bun', ['run', 'src/cli.ts', ...args], {
       cwd: REPO_ROOT,
-      env: { ...process.env, GBRAIN_HOME: tmpHome, HOME: tmpHome, NODE_ENV: 'production' },
+      // NODE_ENV=production re-enables startup hooks, so skip them explicitly: otherwise the
+      // detached update check caches a newer release and prints UPGRADE_AVAILABLE on stderr.
+      env: { ...process.env, GBRAIN_HOME: tmpHome, HOME: tmpHome, NODE_ENV: 'production', GBRAIN_SKIP_STARTUP_HOOKS: '1' },
       encoding: 'utf8',
     });
 

@@ -512,7 +512,9 @@ describe('daily repair and people caps', () => {
     // 100,001 * $0.50/1M ($0.0500005) + reserved maxOutputTokens * $2.50/1M (>= $0.0525),
     // exhausting a $0.052 daily cap so a second page is blocked before dispatch.
     const fixed = `${header}\n| 1 | partial-cap-a | fact | 0.8 | private | low | 2026-02-01 |  |  |  |`;
-    const ledger = dailyLedger(engine, FENCE_REPAIR_LEDGER, { now: () => new Date('2026-12-20T12:00:00Z') });
+    // Isolated resolver: the real-clock fence tests above spend from FENCE_REPAIR_LEDGER on the
+    // actual UTC day, which collides with this fixed date whenever the suite runs on 2026-12-20.
+    const ledger = dailyLedger(engine, { ...FENCE_REPAIR_LEDGER, resolver: 'fences-partial-long-tier-test' }, { now: () => new Date('2026-12-20T12:00:00Z') });
     const runWithCap = async (claim: string) => {
       const slug = `test/fence-${claim}`;
       const page = {
@@ -560,7 +562,7 @@ describe('daily repair and people caps', () => {
       return reply(haiku, fixedRows, usage(100_500, 40));
     });
     const out = await runTier3(target, analysis, incarnation, {
-      ledger: dailyLedger(engine, FENCE_REPAIR_LEDGER, { now: () => new Date('2026-12-22T12:00:00Z') }),
+      ledger: dailyLedger(engine, { ...FENCE_REPAIR_LEDGER, resolver: 'fences-measured-corr-cap-test' }, { now: () => new Date('2026-12-22T12:00:00Z') }),
       store: attemptStore(engine), model: haiku, capSource: 'user',
       perPageUsd: 0.04, perDayUsd: 0.04, timeoutMs: 30_000, now: () => new Date('2026-12-22T12:00:00Z'),
     });
