@@ -36,11 +36,21 @@ import {
   DEFAULT_MAX_POINTERS,
   type ReflexPointer,
 } from './retrieval-reflex.ts';
-import { volunteerContext, type VolunteeredPage } from './volunteer.ts';
+import {
+  candidatesByNorm,
+  gateVolunteeredPointers,
+  VOLUNTEER_MAX_PAGES_CAP,
+  type VolunteeredPage,
+} from './volunteer.ts';
 import { getBrainHotMemoryMeta, type HotMemoryLane } from '../facts/meta-hook.ts';
 import { collapseHotFacts } from '../facts/capture-dedup.ts';
-import type { ArmStatus, RawFactRef } from './delta-cursor.ts';
+import { toMicroIso, type ArmStatus, type RawFactRef } from './delta-cursor.ts';
 import { buildEntityCard, RECENT_FACTS_CAP, type EntityCard, type EntityOpenThread } from '../verbs/entity-card.ts';
+import { isEngineCapabilityRefusal, rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
+import { PINNED_QUESTION_MARKER, QUESTION_PAGE_TYPE } from '../questions/identity.ts';
+import { isQuarantined } from '../quarantine.ts';
+import { resolveHardExcludes } from '../search/source-boost.ts';
+import { sanitizeLiteralWebsearchQuery } from '../search/query-operators.ts';
 import type { FactRow } from '../engine.ts';
 import { isNewerMentionsEnabled, readNewerMentions, renderNewerMentionRow, NEWER_MENTIONS_HEADER, NEWER_MENTIONS_PACK_CHARS, type NewerMentions } from '../mentions/newer-mentions.ts';
 import { estimateTokens } from '../search/token-budget.ts';
@@ -50,7 +60,7 @@ import { resolveReadEligibility, type ReadEligibility } from '../eligibility/pol
 import { proactiveEligibility } from '../eligibility/registry.ts';
 import { pageActivationVerdicts, pageKey, suppressionSummary, type SuppressionSummary } from '../eligibility/activation.ts';
 import { renderTrustedInline, trustFields, type TrustFields } from '../eligibility/labels.ts';
-import { TURN_CONTEXT_ENVELOPE } from './turn-context-envelope.ts';
+import { PROACTIVE_CONTEXT_VERIFICATION_CUE, TURN_CONTEXT_ENVELOPE } from './turn-context-envelope.ts';
 import {
   CHECKPOINTS_FOOTER,
   CHECKPOINTS_HEADER,
@@ -78,7 +88,7 @@ import { quoteFacts, quotesTier, unquoteFactText } from '../search/transcript-qu
  */
 export type ContextMode = 'turn' | 'pack' | 'delta';
 
-export { TURN_CONTEXT_ENVELOPE };
+export { PROACTIVE_CONTEXT_VERIFICATION_CUE, TURN_CONTEXT_ENVELOPE };
 
 /** [ENG-1] Default assembled-block budget (Claude Code hook output cap headroom). */
 export const TURN_CONTEXT_DEFAULT_MAX_BYTES = 8192;
@@ -266,6 +276,13 @@ export interface AssembleTurnContextOpts {
   mode?: ContextMode;
   /** pack/delta — standing entity names to bundle (resolved to cards). */
   entities?: string[];
+  /**
+   * pack mode (explicit context_pack verb): when a free-text entity name misses
+   * exact alias/title/slug lookup, fall back to zero-LLM scoped title/keyword
+   * search (and matching authorized source names) across the caller's readable
+   * sources so repo/topic/code brains return usable cards instead of empty packs.
+   */
+  fallbackToKeyword?: boolean;
   /** delta — ISO cursor; only pages/facts/threads newer than this are returned. */
   since?: string;
   /**
@@ -372,27 +389,30 @@ export async function assembleTurnContext(
   // [G11], and serializing an independent DB read wastes it. Each arm keeps
   // its own try/catch degradation (an error empties that arm, never the block).
 
-  // Arm A: reflex pointers → volunteered pages.
+  // Arm A: reflex pointers → volunteered pages (one shared resolve pass, #10681/#12266).
   const pointersVolunteerArm = (async (): Promise<{
     pointers: ReflexPointer[];
     volunteered: VolunteeredPage[];
   }> => {
-    // 1. Reflex pointers — window candidate extraction + precision-biased
-    //    resolution, slug-only suppression (the windowed contract, codex D7).
+    // 1. Single reflex resolution with the wide volunteer pool cap; slice the
+    //    top DEFAULT_MAX_POINTERS for section 1 and gate the remainder for section 2.
     let pointers: ReflexPointer[] = [];
+    let volunteered: VolunteeredPage[] = [];
+    let candidates: ReturnType<typeof extractCandidatesFromWindow> = [];
+    let block: Awaited<ReturnType<typeof resolveEntitiesToPointers>> = null;
     try {
-      const candidates = extractCandidatesFromWindow(window);
+      candidates = extractCandidatesFromWindow(window);
       if (candidates.length) {
-        const block = await resolveEntitiesToPointers(engine, opts.sourceId, candidates, {
+        block = await resolveEntitiesToPointers(engine, opts.sourceId, candidates, {
           priorContextText: opts.priorContextText,
           suppression: 'slug-only',
-          maxPointers: DEFAULT_MAX_POINTERS,
+          maxPointers: Math.max(DEFAULT_MAX_POINTERS, VOLUNTEER_MAX_PAGES_CAP * 2),
           lexicalArms: opts.lexicalArms,
           excludePrivate: true,
           eligibility: policy,
           onWithheld,
         });
-        pointers = block?.pointers ?? [];
+        pointers = block?.pointers.slice(0, DEFAULT_MAX_POINTERS) ?? [];
       }
     } catch {
       pointers = [];
@@ -400,21 +420,13 @@ export async function assembleTurnContext(
 
     // 2. Volunteered pages (≤3), excluding slugs already surfaced as pointers
     //    this turn; priorContextText suppression handles earlier turns.
-    let volunteered: VolunteeredPage[] = [];
     try {
-      if (window.length) {
+      if (block && window.length) {
         const excludeSlugs = new Set(pointers.map((p) => p.slug));
-        volunteered = await volunteerContext(engine, window, {
-          sourceIds: [opts.sourceId],
-          priorContext: opts.priorContextText,
-          excludeSlugs,
+        volunteered = gateVolunteeredPointers(block, candidatesByNorm(candidates), {
           maxPages: MAX_VOLUNTEERED_PAGES,
-          // v0.46.15+ lexical-arms kill switch rides the same threading as the
-          // pointer arm above (ResolvePointersOpts.lexicalArms).
-          lexicalArms: opts.lexicalArms,
-          excludePrivate: true,
-          eligibility: policy,
-          onWithheld,
+          excludeSlugs,
+          windowSize: window.length,
         });
       }
     } catch {
@@ -508,7 +520,15 @@ function renderWithinBudget(
   const keptPointers = [...pointers];
   const keptVolunteered = [...volunteered];
   const keptFacts = [...facts];
-  let text = render(keptPointers, keptVolunteered, keptFacts);
+  let includeCue = true;
+  let text = render(keptPointers, keptVolunteered, keptFacts, includeCue);
+  if (byteLen(text) <= maxBytes) {
+    return { text, pointers: keptPointers, volunteered: keptVolunteered, facts: keptFacts };
+  }
+  // Drop the static verification cue first so recalled facts and volunteered
+  // pages are never evicted just to retain boilerplate under tight budgets.
+  includeCue = false;
+  text = render(keptPointers, keptVolunteered, keptFacts, includeCue);
   if (byteLen(text) <= maxBytes) {
     return { text, pointers: keptPointers, volunteered: keptVolunteered, facts: keptFacts };
   }
@@ -517,24 +537,24 @@ function renderWithinBudget(
     // Drop any single fact that cannot fit inside maxBytes alongside the current
     // pointers and volunteered pages before evicting shorter facts that do fit.
     for (let i = keptFacts.length - 1; i >= 0; i--) {
-      if (byteLen(render(keptPointers, keptVolunteered, [keptFacts[i]!])) > maxBytes) {
+      if (byteLen(render(keptPointers, keptVolunteered, [keptFacts[i]!], includeCue)) > maxBytes) {
         keptFacts.splice(i, 1);
       }
     }
-    text = render(keptPointers, keptVolunteered, keptFacts);
+    text = render(keptPointers, keptVolunteered, keptFacts, includeCue);
   }
   while (byteLen(text) > maxBytes && keptFacts.length) {
     if (rankedMode) dropRankedFact(keptFacts);
     else dropLowestConfidence(keptFacts);
-    text = render(keptPointers, keptVolunteered, keptFacts);
+    text = render(keptPointers, keptVolunteered, keptFacts, includeCue);
   }
   while (byteLen(text) > maxBytes && keptVolunteered.length) {
     dropLowestConfidence(keptVolunteered);
-    text = render(keptPointers, keptVolunteered, keptFacts);
+    text = render(keptPointers, keptVolunteered, keptFacts, includeCue);
   }
   while (byteLen(text) > maxBytes && keptPointers.length) {
     dropLowestConfidence(keptPointers);
-    text = render(keptPointers, keptVolunteered, keptFacts);
+    text = render(keptPointers, keptVolunteered, keptFacts, includeCue);
   }
   // Even the bare envelope exceeds an absurdly small budget → inject nothing.
   if (byteLen(text) > maxBytes) text = '';
@@ -570,6 +590,7 @@ function render(
   pointers: ReflexPointer[],
   volunteered: VolunteeredPage[],
   facts: TurnContextFact[],
+  includeCue = true,
 ): string {
   if (!pointers.length && !volunteered.length && !facts.length) return '';
   const lines: string[] = [TURN_CONTEXT_ENVELOPE];
@@ -585,6 +606,7 @@ function render(
     }
   }
   if (facts.length) lines.push('', '## Hot memory (recent facts)', ...facts.map(renderFactLine));
+  if (includeCue) lines.push('', PROACTIVE_CONTEXT_VERIFICATION_CUE);
   return lines.join('\n');
 }
 
@@ -619,17 +641,33 @@ export function isAfter(value: string | null | undefined, since: string): boolea
  */
 async function raceDeadline(work: Promise<void>, ms?: number): Promise<string | undefined> {
   if (!ms || ms <= 0) {
-    await work.catch(() => {});
+    await work.catch((err) => { // silent-read-ok: pack assembly arms are fail-soft unless an engine capability refusal fires
+      rethrowCapabilityRefusal(err);
+    });
     return undefined;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<'deadline'>((resolve) => {
     timer = setTimeout(() => resolve('deadline'), ms);
   });
-  const done = work.then(() => undefined).catch(() => undefined);
-  const result = await Promise.race([done, timeout]);
-  if (timer) clearTimeout(timer);
-  return result === 'deadline' ? 'deadline' : undefined;
+  let timedOut = false;
+  const done = work.then(
+    () => undefined,
+    (err) => { // silent-read-ok: pack assembly arms are fail-soft unless an engine capability refusal fires before the deadline
+      if (!timedOut && isEngineCapabilityRefusal(err)) throw err;
+      return undefined;
+    },
+  );
+  try {
+    const result = await Promise.race([done, timeout]);
+    if (result === 'deadline') {
+      timedOut = true;
+      return 'deadline';
+    }
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -682,8 +720,8 @@ async function assemblePack(
   const maxEntities = clampPositive(opts.maxEntities, PACK_DEFAULT_MAX_ENTITIES);
   const sources = opts.sources?.length ? opts.sources : [opts.sourceId];
   const entities = [
-    ...(opts.entities ?? []).filter((e) => typeof e === 'string' && e.trim()).map((name) => ({ name, sources })),
-    ...(opts.entityRefs ?? []).map((ref) => ({ name: ref.name, sources: [ref.sourceId] })),
+    ...(opts.entities ?? []).filter((e) => typeof e === 'string' && e.trim()).map((name) => ({ name, sources, isRef: false })),
+    ...(opts.entityRefs ?? []).map((ref) => ({ name: ref.name, sources: [ref.sourceId], isRef: true })),
   ].slice(0, maxEntities);
 
   // Cards and their newer mentions are keyed by (source_id, slug): two pages sharing a slug in two sources are two entities.
@@ -696,28 +734,165 @@ async function assemblePack(
   let cooperativeCutoff = false;
   // #5575 (CEO-20): context_pack is a proactive surface.
   const policy: ReadEligibility = opts.eligibility ?? await proactiveEligibility({ engine }, 'context_pack').catch(() => ({ suppressFlagged: true }));
+  const admitCard = async (res: Awaited<ReturnType<typeof buildEntityCard>>): Promise<boolean> => {
+    if (!res.found || !res.card || acc.cards.some((c) => keyOf(c) === keyOf(res.card!))) return false;
+    // The card's OWN source decides activation: a same-slug page in another source never gates or admits it.
+    const ref = { source_id: res.card.entity.source_id, slug: res.card.entity.slug };
+    const verdict = (await pageActivationVerdicts(engine, [ref], policy)).get(pageKey(ref));
+    if (verdict?.suppressed) { acc.withheld++; return false; }
+    // Under trust.agent_activation=allow (the default) a flagged entity page stays, labeled unconfirmed.
+    if (verdict && !verdict.belowFloor) {
+      acc.cards.push(verdict.unconfirmed ? { ...res.card, unconfirmed: true as const } : res.card);
+      acc.entityFacts.push(...entityFactsOf(res.card, res.factRows ?? []).filter((f) => !acc.entityFacts.some((e) => e.id === f.id)));
+      return true;
+    }
+    return false;
+  };
   // Cooperative deadline (perf review): raceDeadline abandons but cannot stop
   // the build, and on PGLite's single connection orphaned card queries would
   // queue AHEAD of the caller's next work. Check between iterations so no new
   // query is issued after the deadline fires.
   const build = (async () => {
-    for (const { name, sources: nameSources } of entities) {
+    const missed: Array<{ name: string; sources: readonly string[] }> = [];
+    for (const { name, sources: nameSources, isRef } of entities) {
       if (deadlineAt !== null && Date.now() >= deadlineAt) { cooperativeCutoff = true; return; }
       try {
         const res = await buildEntityCard(engine, nameSources[0]!, name, { remote, readerRemote: opts.untrusted === true, eligibility: policy, omitQuarantined: opts.includeQuarantined !== true, sources: nameSources });
-        if (res.found && res.card && !acc.cards.some((c) => keyOf(c) === keyOf(res.card!))) {
-          // The card's OWN source decides activation: a same-slug page in another source never gates or admits it.
-          const ref = { source_id: res.card.entity.source_id, slug: res.card.entity.slug };
-          const verdict = (await pageActivationVerdicts(engine, [ref], policy)).get(pageKey(ref));
-          if (verdict?.suppressed) acc.withheld++;
-          // Under trust.agent_activation=allow (the default) a flagged entity page stays, labeled unconfirmed.
-          else if (verdict && !verdict.belowFloor) {
-            acc.cards.push(verdict.unconfirmed ? { ...res.card, unconfirmed: true as const } : res.card);
-            acc.entityFacts.push(...entityFactsOf(res.card, res.factRows ?? []).filter((f) => !acc.entityFacts.some((e) => e.id === f.id)));
+        if (res.found && res.card) {
+          await admitCard(res);
+        } else if (!isRef && !res.withheld && !res.degraded?.length && opts.fallbackToKeyword === true) {
+          missed.push({ name, sources: nameSources });
+        }
+      } catch (err) { // silent-read-ok: skip a single failing entity lookup unless an engine capability refusal fires
+        rethrowCapabilityRefusal(err);
+      }
+    }
+    // GST-6367: explicit context_pack calls naming repos/projects/topics on a code/PR/conversation brain
+    // miss exact alias/title/slug lookup. Fall back to zero-LLM scoped title+keyword search (and matching
+    // authorized source names) within the caller's readable sources so cards are non-empty while keeping
+    // private-page, quarantine, trust-floor, and source-scope invariants identical to exact cards.
+    if (missed.length > 0 && acc.cards.length < maxEntities) {
+      let excludePrivate: boolean | undefined;
+      let slugifyFn: ((s: string) => string) | undefined;
+      try {
+        const [{ resolveExcludePrivatePages }, { slugify }] = await Promise.all([
+          import('../search/private-visibility.ts'),
+          import('../entities/resolve.ts'),
+        ]);
+        excludePrivate = await resolveExcludePrivatePages(engine, remote ? undefined : false);
+        slugifyFn = slugify;
+      } catch (err) { // silent-read-ok: best-effort context_pack fallback setup skips fallback without dropping hot facts
+        rethrowCapabilityRefusal(err);
+      }
+      if (excludePrivate !== undefined && slugifyFn) {
+      const slugify = slugifyFn;
+      const FALLBACK_SEARCH_LIMIT = 6;
+      const matchesSourceName = (sourceId: string, name: string): boolean => {
+        const srcLc = sourceId.toLowerCase();
+        const nameLc = name.trim().toLowerCase();
+        if (!nameLc) return false;
+        if (srcLc === nameLc) return true;
+        const slug = slugify(nameLc);
+        if (slug.length < 2) return false;
+        return srcLc === slug || srcLc.startsWith(`${slug}-`) || srcLc.endsWith(`-${slug}`) || srcLc.includes(`-${slug}-`);
+      };
+      for (let i = 0; i < missed.length && acc.cards.length < maxEntities; i++) {
+        if (deadlineAt !== null && Date.now() >= deadlineAt) { cooperativeCutoff = true; return; }
+        const { name, sources: nameSources } = missed[i]!;
+        const remainingSlots = maxEntities - acc.cards.length;
+        const remainingMissed = missed.length - i;
+        const perEntityCap = missed.length === 1
+          ? Math.min(3, remainingSlots)
+          : Math.min(2, Math.max(1, Math.ceil(remainingSlots / remainingMissed)));
+        const searchLimit = Math.max(FALLBACK_SEARCH_LIMIT, perEntityCap * 3);
+        const searchScope = {
+          limit: searchLimit,
+          sourceIds: [...nameSources],
+          excludePrivate,
+          requireSafeChunks: opts.untrusted === true || remote,
+          ...(policy.floor ? { minTrust: policy.floor } : {}),
+          ...(policy.suppressFlagged ? { suppressFlagged: true } : {}),
+        };
+        const lexicalQuery = sanitizeLiteralWebsearchQuery(name);
+        const candidates: Array<{ source_id: string; slug: string; rank: number; score: number }> = [];
+        const candByKey = new Map<string, { source_id: string; slug: string; rank: number; score: number }>();
+        const existingCardKeys = new Set(acc.cards.map(keyOf));
+        const pushCand = (source_id: string, slug: string, rank: number, score: number) => {
+          const k = pageKey({ source_id, slug });
+          if (existingCardKeys.has(k)) return;
+          const prev = candByKey.get(k);
+          if (prev) {
+            if (rank < prev.rank || (rank === prev.rank && score > prev.score)) {
+              prev.rank = rank;
+              prev.score = score;
+            }
+            return;
+          }
+          const entry = { source_id, slug, rank, score };
+          candByKey.set(k, entry);
+          candidates.push(entry);
+        };
+        if (lexicalQuery) {
+          try {
+            const titleHits = await engine.searchTitles(lexicalQuery, searchScope);
+            for (const h of titleHits) {
+              if (h.keyword_relaxed) continue;
+              pushCand(h.source_id ?? nameSources[0]!, h.slug, 0, Number(h.score ?? 0));
+            }
+          } catch (err) { // silent-read-ok: best-effort context_pack title fallback skips a failing search arm
+            rethrowCapabilityRefusal(err);
+          }
+          if (deadlineAt !== null && Date.now() >= deadlineAt) { cooperativeCutoff = true; return; }
+          try {
+            const kwHits = await engine.searchKeyword(lexicalQuery, searchScope);
+            for (const h of kwHits) {
+              if (h.keyword_relaxed) continue;
+              pushCand(h.source_id ?? nameSources[0]!, h.slug, 1, Number(h.score ?? 0));
+            }
+          } catch (err) { // silent-read-ok: best-effort context_pack keyword fallback skips a failing search arm
+            rethrowCapabilityRefusal(err);
           }
         }
-      } catch {
-        /* fail-soft: skip this entity */
+        if (!candidates.some((c) => c.rank < 2)) {
+          const listLimit = Math.max(perEntityCap * 4, 16);
+          const excludeSlugPrefixes = resolveHardExcludes();
+          for (const src of nameSources) {
+            if (!matchesSourceName(src, name)) continue;
+            if (deadlineAt !== null && Date.now() >= deadlineAt) { cooperativeCutoff = true; return; }
+            try {
+              const pages = await engine.listPages({
+                sourceId: src,
+                limit: listLimit,
+                sort: 'updated_desc',
+                excludePrivate,
+                excludeSlugPrefixes,
+              });
+              for (const pg of pages) {
+                if (pg.type === QUESTION_PAGE_TYPE || pg.frontmatter?.[PINNED_QUESTION_MARKER] != null) continue;
+                if (opts.includeQuarantined !== true && isQuarantined(pg.frontmatter)) continue;
+                pushCand(src, pg.slug, 2, 0);
+              }
+            } catch (err) { // silent-read-ok: best-effort context_pack source listing skips one failing source
+              rethrowCapabilityRefusal(err);
+            }
+          }
+        }
+        candidates.sort((a, b) => a.rank - b.rank || b.score - a.score);
+        let added = 0;
+        for (const cand of candidates) {
+          if (added >= perEntityCap || acc.cards.length >= maxEntities) break;
+          if (deadlineAt !== null && Date.now() >= deadlineAt) { cooperativeCutoff = true; return; }
+          try {
+            const res = await buildEntityCard(engine, cand.source_id, cand.slug, {
+              remote, readerRemote: opts.untrusted === true, eligibility: policy,
+              omitQuarantined: opts.includeQuarantined !== true, sources: [cand.source_id],
+            });
+            if (await admitCard(res)) added++;
+          } catch (err) { // silent-read-ok: best-effort context_pack fallback skips one unreadable candidate card
+            rethrowCapabilityRefusal(err);
+          }
+        }
+      }
       }
     }
     if (deadlineAt !== null && Date.now() >= deadlineAt) { cooperativeCutoff = true; return; }
@@ -810,6 +985,7 @@ async function assembleDelta(
     typeof opts.deadlineMs === 'number' && opts.deadlineMs > 0 ? Date.now() + opts.deadlineMs : null;
   const pastDeadline = () => deadlineAt !== null && Date.now() >= deadlineAt;
 
+  const sources = opts.sources && opts.sources.length > 1 ? [...opts.sources] : null;
   const build = (async () => {
     if (since) {
       try {
@@ -822,7 +998,7 @@ async function assembleDelta(
           ...(opts.sinceSlug !== undefined
             ? { updatedAfterKeyset: { updatedAt: since, slug: opts.sinceSlug } }
             : { updated_after: since }),
-          sourceId: opts.sourceId,
+          ...(sources ? { sourceIds: sources } : { sourceId: opts.sourceId }),
           // Match the facts + entity-card arms: delta is world-only unless a
           // trusted local caller explicitly sets includePrivate.  Without
           // this engine-level filter, a default/remote delta exposed private
@@ -831,28 +1007,61 @@ async function assembleDelta(
           limit: DELTA_PAGE_FETCH_LIMIT + 1,
           sort: 'updated_asc',
         });
-        const window = pages.slice(0, DELTA_PAGE_FETCH_LIMIT);
+        const pageUpdatedIso = (p: (typeof pages)[number]) =>
+          p.updated_at_iso ?? (p.updated_at instanceof Date ? p.updated_at.toISOString() : String(p.updated_at));
+        let window = pages.slice(0, DELTA_PAGE_FETCH_LIMIT);
+        let overflow = pages.length > DELTA_PAGE_FETCH_LIMIT;
+        // #12126: on a multi-source federated delta, never split an identical
+        // (updated_at, slug) tie across the page boundary, or advancing the
+        // v1 (updated_at, slug) cursor would skip the undelivered peer row.
+        if (sources && overflow) {
+          const bound = pages[DELTA_PAGE_FETCH_LIMIT]!;
+          const boundTs = toMicroIso(pageUpdatedIso(bound));
+          let cut = window.length;
+          while (cut > 0 && window[cut - 1]!.slug === bound.slug && toMicroIso(pageUpdatedIso(window[cut - 1]!)) === boundTs) cut--;
+          if (cut > 0) {
+            window = window.slice(0, cut);
+          } else {
+            const expanded = await engine.listPages({
+              ...(opts.sinceSlug !== undefined
+                ? { updatedAfterKeyset: { updatedAt: since, slug: opts.sinceSlug } }
+                : { updated_after: since }),
+              sourceIds: sources,
+              excludePrivate: remote,
+              limit: sources.length + 1,
+              sort: 'updated_asc',
+            });
+            let eCut = Math.min(expanded.length, sources.length);
+            if (expanded.length > sources.length) {
+              const nextRow = expanded[sources.length]!;
+              const nextTs = toMicroIso(pageUpdatedIso(nextRow));
+              while (eCut > 0 && expanded[eCut - 1]!.slug === nextRow.slug && toMicroIso(pageUpdatedIso(expanded[eCut - 1]!)) === nextTs) eCut--;
+            }
+            window = expanded.slice(0, eCut);
+            overflow = expanded.length > window.length;
+          }
+        }
+        const pageSource = (p: (typeof pages)[number]) => p.source_id ?? opts.sourceId;
         // Labels are best-effort on an unfloored read; with a floor, an unreadable tier fails the arm closed.
-        const verdicts = await pageActivationVerdicts(engine, window.map(p => ({ source_id: opts.sourceId, slug: p.slug })), { floor: policy.floor })
+        const verdicts = await pageActivationVerdicts(engine, window.map(p => ({ source_id: pageSource(p), slug: p.slug })), { floor: policy.floor })
           .catch((error: unknown) => {
             if (policy.floor) throw error;
-            return new Map(window.map(p => [pageKey({ source_id: opts.sourceId, slug: p.slug }),
+            return new Map(window.map(p => [pageKey({ source_id: pageSource(p), slug: p.slug }),
               { tier: 'unknown' as const, origin: { channel: 'unrecorded' }, belowFloor: false, suppressed: false, unconfirmed: false }]));
           });
         acc.pages = {
           status: 'ok',
-          overflow: pages.length > DELTA_PAGE_FETCH_LIMIT,
+          overflow,
           rows: window.flatMap((p) => {
-            const v = verdicts.get(pageKey({ source_id: opts.sourceId, slug: p.slug }));
+            const v = verdicts.get(pageKey({ source_id: pageSource(p), slug: p.slug }));
             return v && !v.belowFloor ? [{ p, trust: { ...trustFields(v.tier, v.origin), ...(v.unconfirmed ? { unconfirmed: true as const } : {}), ...('guest' in v && v.guest ? { origin: 'guest', guest: v.guest } : {}) } }] : [];
           }).map(({ p, trust }) => ({
             slug: p.slug,
-            source_id: opts.sourceId,
+            source_id: pageSource(p),
             title: p.title,
             // Column-precision cursor: `next_cursor.since` minted from a JS Date
             // re-selects every same-millisecond row on the next wake.
-            updated_at:
-              p.updated_at_iso ?? (p.updated_at instanceof Date ? p.updated_at.toISOString() : String(p.updated_at)),
+            updated_at: pageUpdatedIso(p),
             ...trust,
           })),
         };
@@ -872,17 +1081,37 @@ async function assembleDelta(
         const { resolveExcludePrivatePages, worldOnlyFacts } = await import('../search/private-visibility.ts');
         const visibility = worldOnlyFacts(remote) ? (['world'] as ('private' | 'world')[]) : undefined;
         const excludePrivate = await resolveExcludePrivatePages(engine, remote ? undefined : false);
-        const rows = await engine.listFactsKeyset(
-          opts.sourceId,
-          after ? { createdAt: after.at, id: after.id } : null,
-          { activeOnly: true, limit: DELTA_FACT_FETCH_LIMIT + 1, visibility, excludePrivate, fingerprint: true, eligibility: { floor: policy.floor } },
-        );
+        const keysetOpts = { activeOnly: true, limit: DELTA_FACT_FETCH_LIMIT + 1, visibility, excludePrivate, fingerprint: true, eligibility: { floor: policy.floor } };
+        const keysetAfter = after ? { createdAt: after.at, id: after.id } : null;
+        const iso = (r: { created_at_iso?: string; created_at: Date }) => r.created_at_iso ?? r.created_at.toISOString();
+        const cmpAsc = (a: { created_at_iso?: string; created_at: Date; id: number }, b: { created_at_iso?: string; created_at: Date; id: number }) => {
+          const ta = toMicroIso(iso(a)), tb = toMicroIso(iso(b));
+          return ta < tb ? -1 : ta > tb ? 1 : a.id - b.id;
+        };
+        const rows = sources
+          ? (await Promise.all(sources.map(src => engine.listFactsKeyset(src, keysetAfter, keysetOpts)))).flat().sort(cmpAsc)
+          : await engine.listFactsKeyset(opts.sourceId, keysetAfter, keysetOpts);
         const kept = rows.slice(0, DELTA_FACT_FETCH_LIMIT);
         const probe = rows.length > DELTA_FACT_FETCH_LIMIT ? rows[DELTA_FACT_FETCH_LIMIT] : null;
-        const iso = (r: (typeof rows)[number]) => r.created_at_iso ?? r.created_at.toISOString();
         const members = new Map<number, number>();
         // #5888: duplicates collapse to their newest representative, as in hot memory.
-        const collapsed = await collapseHotFacts(engine, opts.sourceId, kept, members);
+        let collapsed: Awaited<ReturnType<typeof collapseHotFacts<(typeof kept)[number]>>>;
+        if (sources) {
+          const bySource = new Map<string, typeof kept>();
+          for (const r of kept) {
+            const src = r.source_id ?? opts.sourceId;
+            bySource.set(src, [...(bySource.get(src) ?? []), r]);
+          }
+          const parts = await Promise.all([...bySource.entries()].map(([src, group]) => collapseHotFacts(engine, src, group, members)));
+          const firstIdx = new Map<number, number>();
+          kept.forEach((r, i) => {
+            const rep = members.get(r.id) ?? r.id;
+            if (!firstIdx.has(rep)) firstIdx.set(rep, i);
+          });
+          collapsed = parts.flat().sort((a, b) => (firstIdx.get(a.id) ?? 0) - (firstIdx.get(b.id) ?? 0));
+        } else {
+          collapsed = await collapseHotFacts(engine, opts.sourceId, kept, members);
+        }
         // #8042: a remote reader gets a fact taken from third-party text quoted.
         const shown: Array<(typeof collapsed)[number] & { quoted?: 'transcript' }> = remote ? await quoteFacts(engine, collapsed, opts.untrusted === true) : collapsed;
         acc.facts = {
@@ -923,7 +1152,7 @@ async function assembleDelta(
     for (const name of entities) {
       if (pastDeadline()) return;
       try {
-        const res = await buildEntityCard(engine, opts.sourceId, name, { remote, readerRemote: opts.untrusted === true, eligibility: { floor: policy.floor }, omitQuarantined: true });
+        const res = await buildEntityCard(engine, opts.sourceId, name, { remote, readerRemote: opts.untrusted === true, eligibility: { floor: policy.floor }, omitQuarantined: true, ...(sources ? { sources } : {}) });
         if (res.found && res.card) {
           for (const t of res.card.open_threads ?? []) {
             if (!since || (t.date && isAfter(t.date, since))) items.push(t);

@@ -56,7 +56,7 @@ const DERIVED_LINK_SOURCES = ['markdown', 'frontmatter', 'mentions', 'wikilink-r
 export const REBUILD_STORES: Readonly<Record<string, 'stated' | 'derived'>> = {
   facts: 'stated', takes: 'stated', timeline_entries: 'stated', page_aliases: 'stated', slug_aliases: 'stated', tags: 'stated',
   files: 'stated', raw_data: 'stated', secret_store: 'stated', secret_store_occurrence: 'stated', core_edit_notices: 'stated', write_gate_holds: 'stated', write_gate_receipts: 'stated', links: 'stated', labels: 'stated',
-  pages: 'derived', page_versions: 'derived', content_chunks: 'derived', query_cache: 'derived', take_proposals: 'derived', open_loops: 'derived',
+  pages: 'derived', page_versions: 'derived', content_chunks: 'derived', chunk_fts: 'derived', query_cache: 'derived', take_proposals: 'derived', open_loops: 'derived',
   slug_rename_history: 'derived', trust_proposals: 'derived', decide_proposals: 'derived', decide_review_queue: 'derived',
   decide_review_proposals: 'derived', persistence_requests: 'derived', persistence_effects: 'derived', derived_generations: 'derived',
   derived_generation_items: 'derived', retrieval_event_pages: 'derived', retrieval_event_links: 'derived', retrieval_feedback: 'derived',
@@ -82,7 +82,7 @@ const CARRY_LINKS_SQL = `WITH fresh AS (SELECT id FROM pages WHERE source_id = $
   SELECT id, (SELECT count(*)::int FROM carried) AS carried FROM fresh`;
 
 /** Frontmatter keys synthesis and its write path set on a concept (synthesize-concepts.ts, serializeMarkdown, the trust stamp); any other key keeps it hidden. */
-const SYNTHESIS_KEYS: readonly string[] = ['type', 'title', 'trust_tier', 'tier', 'mention_count', 'composite_score', 'synthesis_mode', 'member_hash',
+const SYNTHESIS_KEYS: readonly string[] = ['type', 'title', 'created', 'trust_tier', 'tier', 'mention_count', 'composite_score', 'synthesis_mode', 'member_hash',
   'synthesized_at', 'synthesized_by', 'visibility', 'unverified_claims'];
 
 const WIDER = 'its current members are all world-readable and the hidden concept was not';

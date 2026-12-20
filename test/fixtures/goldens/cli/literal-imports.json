@@ -84,6 +84,9 @@
       "enrich": [
         "./commands/enrich.ts"
       ],
+      "episodes": [
+        "./commands/episodes.ts"
+      ],
       "eval": [
         "./commands/eval-takes-quality.ts",
         "./commands/eval.ts"
@@ -135,7 +138,12 @@
         "./commands/ledger.ts"
       ],
       "loops": [
-        "./commands/loops.ts"
+        "./commands/loops.ts",
+        "./core/config.ts",
+        "./core/cli-options.ts",
+        "./core/cli-socket/protocol.ts",
+        "./core/mcp-client.ts",
+        "./cli/source-scope.ts"
       ],
       "lsd": [
         "./commands/lsd.ts"

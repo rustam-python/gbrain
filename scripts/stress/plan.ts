@@ -250,6 +250,7 @@ export function stressNeedsAddon(file: string): boolean {
   return /^test\/e2e\/shadow-write-compare(?:-[\w-]+)?\.test\.ts$/.test(file) || new Set([
     'test/backup-rust-restore-format7-seed.test.ts', 'test/e2e/shadow-en-us-purge-readiness.test.ts',
     'test/e2e/shadow-owner-only-marks-lock.test.ts', 'test/e2e/shadow-seed-state.test.ts',
+    'test/engine-parity/part7-seeded-embedding-withdrawal.test.ts',
     'test/rust-engine-shadow-reseed-refusal.test.ts', 'test/rust-engine-store.test.ts',
     'test/shadow-seed-command.test.ts', 'test/shadow-seed-pieces.test.ts', 'test/shadow-seed-state.test.ts',
     'test/shadow-seed.test.ts', 'test/shadow-store-admission-format7.test.ts',
@@ -269,38 +270,75 @@ const ADDON_ITERATION_FLOORS: Record<string, number> = {
 
 export interface WorkItem { file: string; first: number; count: number; estimateMs: number }
 export interface Shard { index: number; items: WorkItem[]; estimateMs: number }
+export interface PlanShardsOptions {
+  /** Optional upper bound on iterations of one file placed in a single chunk (and therefore on one shard). */
+  maxIterationsPerChunk?: number;
+  /** Minimum full-file estimate (ms) before `maxIterationsPerChunk` splits a file. */
+  minSplitFileMs?: number;
+}
 
 /**
- * Split files into work items (a file's iterations are chunked when ten of
- * them exceed the budget) and pack them into the fewest shards whose
- * estimates stay within `budgetMs`. No shard-count cap: runners queue.
+ * Split files into work items (a file's iterations are chunked when they exceed
+ * the budget, `f.maxIterations`, or `opts.maxIterationsPerChunk`) and pack them
+ * into the fewest shards whose estimates stay within `budgetMs` while never
+ * placing two chunks of the same file on the same shard. No shard-count cap:
+ * runners queue.
  */
-export function planShards(files: Array<{ file: string; perIterationMs: number; setupMs?: number; addon?: boolean; maxIterations?: number }>, iterations: number, budgetMs: number, firstIteration = 1): Shard[] {
+export function planShards(
+  files: Array<{ file: string; perIterationMs: number; setupMs?: number; addon?: boolean; maxIterations?: number }>,
+  iterations: number,
+  budgetMs: number,
+  firstIteration = 1,
+  opts?: PlanShardsOptions,
+): Shard[] {
   // Different addon availability means different coverage and timings. Never mix the two profiles.
   if (files.some(f => f.addon) && files.some(f => !f.addon)) {
-    return [false, true].flatMap(addon => planShards(files.filter(f => !!f.addon === addon), iterations, budgetMs, firstIteration))
+    return [false, true].flatMap(addon => planShards(files.filter(f => !!f.addon === addon), iterations, budgetMs, firstIteration, opts))
       .map((shard, index) => ({ ...shard, index: index + 1 }));
   }
+  const chunkCap = typeof opts?.maxIterationsPerChunk === 'number' && Number.isFinite(opts.maxIterationsPerChunk) && opts.maxIterationsPerChunk >= 1
+    ? Math.floor(opts.maxIterationsPerChunk)
+    : undefined;
+  const minSplitFileMs = typeof opts?.minSplitFileMs === 'number' && Number.isFinite(opts.minSplitFileMs) && opts.minSplitFileMs > 0
+    ? opts.minSplitFileMs
+    : 0;
   const items: WorkItem[] = [];
   for (const f of files) {
     const per = f.perIterationMs + ITERATION_OVERHEAD_MS;
-    const chunk = Math.max(1, Math.min(iterations, f.maxIterations ?? iterations, Math.floor((budgetMs - (f.setupMs ?? 0)) / per)));
+    const setupMs = f.setupMs ?? 0;
+    const fullEstimateMs = setupMs + per * iterations;
+    const optCap = chunkCap !== undefined && fullEstimateMs >= minSplitFileMs ? chunkCap : iterations;
+    const chunk = Math.max(1, Math.min(iterations, f.maxIterations ?? iterations, optCap, Math.floor((budgetMs - setupMs) / per)));
     for (let first = 0; first < iterations; first += chunk) {
       const count = Math.min(chunk, iterations - first);
-      items.push({ file: f.file, first: firstIteration + first, count, estimateMs: (f.setupMs ?? 0) + per * count });
+      items.push({ file: f.file, first: firstIteration + first, count, estimateMs: setupMs + per * count });
     }
   }
   if (!items.length) return [];
   items.sort((a, b) => b.estimateMs - a.estimateMs || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.first - b.first));
+  const chunksByFile = new Map<string, number>();
+  for (const item of items) chunksByFile.set(item.file, (chunksByFile.get(item.file) ?? 0) + 1);
+  const maxChunksPerFile = Math.max(...chunksByFile.values());
+  const splitFiles = new Set([...chunksByFile].filter(([, c]) => c > 1).map(([f]) => f));
   const total = items.reduce((s, i) => s + i.estimateMs, 0);
-  for (let n = Math.max(1, Math.ceil(total / budgetMs)); ; n++) {
+  const startShards = Math.min(items.length, Math.max(1, Math.ceil(total / budgetMs), maxChunksPerFile));
+  for (let n = startShards; ; n++) {
     const shards: Shard[] = Array.from({ length: n }, (_, i) => ({ index: i + 1, items: [], estimateMs: 0 }));
+    const shardFiles = splitFiles.size ? Array.from({ length: n }, () => new Set<string>()) : undefined;
     for (const item of items) {
-      const target = shards.reduce((min, s) => (s.estimateMs < min.estimateMs ? s : min));
-      target.items.push(item);
-      target.estimateMs += item.estimateMs;
+      const checkFile = shardFiles !== undefined && splitFiles.has(item.file);
+      let targetIdx = -1;
+      for (let idx = 0; idx < shards.length; idx++) {
+        if (checkFile && shardFiles[idx]!.has(item.file)) continue;
+        if (targetIdx === -1 || shards[idx]!.estimateMs < shards[targetIdx]!.estimateMs) targetIdx = idx;
+      }
+      shards[targetIdx]!.items.push(item);
+      shards[targetIdx]!.estimateMs += item.estimateMs;
+      if (checkFile) shardFiles[targetIdx]!.add(item.file);
     }
-    if (shards.every(s => s.estimateMs <= budgetMs) || n >= items.length) return shards.filter(s => s.items.length);
+    if (shards.every(s => s.estimateMs <= budgetMs || s.items.length === 1) || n >= items.length) {
+      return shards.filter(s => s.items.length).map((s, index) => ({ ...s, index: index + 1 }));
+    }
   }
 }
 
@@ -358,7 +396,9 @@ export function mineStressIterations(logs: string[]): Map<string, number> {
  * Measured milliseconds for one iteration of `file` in `profile`: a measured stress iteration first, else the lane's
  * weight, else the lane's `unmeasured` quantile (p75 unless the caller asks for a more conservative one).
  */
-export function iterationEstimateMs(file: string, profile: ProfileName, w: Weights, unmeasured = 0.75): number {
+export interface FallbackFloors { armsMs?: number; slowMs?: number; files?: Record<string, number> }
+
+export function iterationEstimateMs(file: string, profile: ProfileName, w: Weights, unmeasured = 0.75, floors?: FallbackFloors): number {
   if (stressNeedsAddon(file)) {
     // Split E2E suites retain the 180-second file bound. Reserve that bound until measured separately.
     const floor = ADDON_ITERATION_FLOORS[file] ?? (file.startsWith('test/e2e/shadow-write-compare') ? 180_000 : 0);
@@ -367,11 +407,12 @@ export function iterationEstimateMs(file: string, profile: ProfileName, w: Weigh
   }
   const stressed = w.stress?.get(file);
   if (stressed !== undefined) return stressed;
+  const fileFloor = floors?.files?.[file] ?? 0;
   switch (profile) {
-    case 'postgres-arm': return w.arms.get(file) ?? quantile([...w.arms.values()], unmeasured);
+    case 'postgres-arm': return w.arms.get(file) ?? Math.max(quantile([...w.arms.values()], unmeasured), floors?.armsMs ?? 0, fileFloor);
     case 'e2e': return w.e2e.get(file) ?? quantile([...w.e2e.values()], unmeasured);
     case 'serial': return (w.serialSeconds.get(file) ?? quantile([...w.serialSeconds.values()], unmeasured, 30)) * 1000;
-    case 'slow': return w.unit.get(file) ?? 120_000;
+    case 'slow': return w.unit.get(file) ?? Math.max(SPECIAL_FILES[file]?.timeoutMs ?? 120_000, floors?.slowMs ?? 0, fileFloor);
     default: return w.unit.get(file) ?? quantile([...w.unit.values()], unmeasured);
   }
 }

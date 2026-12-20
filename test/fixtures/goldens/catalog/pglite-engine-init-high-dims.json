@@ -87,6 +87,9 @@
       "context_volunteer_events.context_volunteer_events_pkey": "p PRIMARY KEY (id)",
       "conversation_parser_llm_cache.conversation_parser_llm_cache_call_shape_check": "c CHECK ((call_shape = ANY (ARRAY['polish'::text, 'fallback'::text])))",
       "conversation_parser_llm_cache.conversation_parser_llm_cache_pkey": "p PRIMARY KEY (content_sha256, model_id, call_shape)",
+      "conversation_publication_clock.conversation_publication_clock_page_id_fkey": "f FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE",
+      "conversation_publication_clock.conversation_publication_clock_pkey": "p PRIMARY KEY (page_id)",
+      "conversation_publication_clock.conversation_publication_clock_seq_check": "c CHECK ((seq > 0))",
       "core_edit_notices.core_edit_notices_pkey": "p PRIMARY KEY (id)",
       "decide_calibrations.decide_calibrations_pkey": "p PRIMARY KEY (id)",
       "decide_proposals.decide_proposals_pkey": "p PRIMARY KEY (id)",
@@ -128,6 +131,18 @@
       "entity_identity_reviews.entity_identity_reviews_origin_check": "c CHECK ((origin = ANY (ARRAY['database'::text, 'git'::text])))",
       "entity_identity_reviews.entity_identity_reviews_pkey": "p PRIMARY KEY (decision_id)",
       "entity_identity_reviews.entity_identity_reviews_verdict_check": "c CHECK ((verdict = ANY (ARRAY['same'::text, 'different'::text])))",
+      "episode_enrollments.episode_enrollments_epoch_key": "u UNIQUE (epoch)",
+      "episode_enrollments.episode_enrollments_mode_check": "c CHECK ((mode = ANY (ARRAY['enabled'::text, 'disabled'::text, 'revoked'::text])))",
+      "episode_enrollments.episode_enrollments_pkey": "p PRIMARY KEY (source_incarnation)",
+      "episode_enrollments.episode_enrollments_source_incarnation_fkey": "f FOREIGN KEY (source_incarnation) REFERENCES sources(incarnation) ON DELETE RESTRICT",
+      "episode_evidence.episode_evidence_epoch_fkey": "f FOREIGN KEY (epoch) REFERENCES episode_enrollments(epoch) ON DELETE CASCADE",
+      "episode_evidence.episode_evidence_pkey": "p PRIMARY KEY (epoch, event_id, variant_hash)",
+      "episode_replay_seals.episode_replay_seals_epoch_fkey": "f FOREIGN KEY (epoch) REFERENCES episode_enrollments(epoch) ON DELETE CASCADE",
+      "episode_replay_seals.episode_replay_seals_pkey": "p PRIMARY KEY (epoch, locator)",
+      "episode_source_cleanup_claims.episode_source_cleanup_claims_check": "c CHECK ((expires_at > claimed_at))",
+      "episode_source_cleanup_claims.episode_source_cleanup_claims_operation_check": "c CHECK ((operation = ANY (ARRAY['remove'::text, 'purge'::text, 'expired_purge'::text])))",
+      "episode_source_cleanup_claims.episode_source_cleanup_claims_pkey": "p PRIMARY KEY (source_incarnation)",
+      "episode_source_cleanup_claims.episode_source_cleanup_claims_source_incarnation_fkey": "f FOREIGN KEY (source_incarnation) REFERENCES sources(incarnation) ON DELETE CASCADE",
       "eval_candidates.eval_candidates_detail_check": "c CHECK (((detail IS NULL) OR (detail = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text]))))",
       "eval_candidates.eval_candidates_detail_resolved_check": "c CHECK (((detail_resolved IS NULL) OR (detail_resolved = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text]))))",
       "eval_candidates.eval_candidates_pkey": "p PRIMARY KEY (id)",
@@ -701,7 +716,7 @@
       "gbrain_guard_deferred_request()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=edf066d51ee76d4037663393271883a12d7fdf4f0f01b7d1faa9e979d552c6c6",
       "gbrain_guard_effect_protocol()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=aa01528006dd7029eac6808e0233991524c9de9dc14aaf41f44160d67a747042",
       "gbrain_guard_guest_records()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=2d055da8535efc1d03d9e4e1b6ebaff581577f2b20726617821434266fb27597",
-      "gbrain_guard_inserted_facts()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=987e77b02393511a72e1503c3900d5162d90f5473a2c6f83c23cdd5689601856",
+      "gbrain_guard_inserted_facts()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=e0797ab75c98670aed0e9cd09e74615a687b5936856a01250d5e4cab426e5eb1",
       "gbrain_guard_protocol_activation()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=bb477ec66ecac06e6edba773a94a2834ef4286a0b9e5cfa8b9b8646e003b0b9e",
       "gbrain_guard_request_protocol()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=2709686143e064b577e2b3c8e3e2b1009d52a836a2bc709f5f003a251eb004d2",
       "gbrain_guard_skill_publication()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=e854c0d058e75a65c3a90127c5c417380975100e83fc34288f6085e786df10a9",
@@ -720,7 +735,7 @@
       "gbrain_owner_only_reads_complete(p_rel regclass, p_cmd text)": "RETURNS boolean kind=f lang=sql volatility=s secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=2c2b46359633952f2a98e6283755d83ab84d1c1e5c1691ebd75f195a0662e78a",
       "gbrain_owner_only_row_deleted()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=a8b6e20951e5343b5966ba13aaa23d4c0bdbeedc7bd7da35a563a04d3fa117c0",
       "gbrain_owner_only_source_changed()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=828a97ae2eec8267c2cacd97f574df2bbaf7604c92c19d0c87c447cc9fe86b73",
-      "gbrain_preserve_fact_withdrawal()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=9969685406ebbe862fd08037eb4a81b31524ae422069c61d442b082369ae920c",
+      "gbrain_preserve_fact_withdrawal()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=83d357f5a093920d4b1e0263dff5c6d3d7cc4e4a04d03c7b3643001f0efc67de",
       "gbrain_queue_page_projection()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=dc7a279205df83f00b9147adea8e609a410d0484d04648ea3fdb4344a5caf259",
       "gbrain_refuse_purged_fact()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=7da3c1a6b9fd96be5ce5b09924815ce140cc2cbb1da0755cffc34706846175b9",
       "gbrain_refuse_purged_page()": "RETURNS trigger kind=f lang=plpgsql volatility=v secdef=false config=[search_path=pg_catalog, public, pg_temp] body_sha256=5a4d7edc34063b61f333fa24f0ce3e632c10d4f4759b023e876ff6624f4180db",
@@ -832,6 +847,9 @@
       "conversation_parser_llm_cache": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
+      "conversation_publication_clock": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
       "core_edit_notices": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
@@ -899,6 +917,18 @@
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
       "entity_identity_reviews": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
+      "episode_enrollments": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
+      "episode_evidence": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
+      "episode_replay_seals": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
+      "episode_source_cleanup_claims": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
       "eval_candidates": [
@@ -1422,6 +1452,7 @@
       "context_volunteer_events_src_slug_idx": "CREATE INDEX context_volunteer_events_src_slug_idx ON public.context_volunteer_events USING btree (source_id, slug)",
       "context_volunteer_events_src_time_idx": "CREATE INDEX context_volunteer_events_src_time_idx ON public.context_volunteer_events USING btree (source_id, volunteered_at DESC)",
       "conversation_parser_llm_cache_pkey": "CREATE UNIQUE INDEX conversation_parser_llm_cache_pkey ON public.conversation_parser_llm_cache USING btree (content_sha256, model_id, call_shape)",
+      "conversation_publication_clock_pkey": "CREATE UNIQUE INDEX conversation_publication_clock_pkey ON public.conversation_publication_clock USING btree (page_id)",
       "core_edit_notices_pending_idx": "CREATE INDEX core_edit_notices_pending_idx ON public.core_edit_notices USING btree (source_id, slug, id) WHERE (acked_at IS NULL)",
       "core_edit_notices_pkey": "CREATE UNIQUE INDEX core_edit_notices_pkey ON public.core_edit_notices USING btree (id)",
       "decide_calibrations_lookup_idx": "CREATE INDEX decide_calibrations_lookup_idx ON public.decide_calibrations USING btree (slot, provider, model_resolved, created_at DESC)",
@@ -1469,6 +1500,19 @@
       "entity_identities_pkey": "CREATE UNIQUE INDEX entity_identities_pkey ON public.entity_identities USING btree (id)",
       "entity_identity_reviews_entity_idx": "CREATE INDEX entity_identity_reviews_entity_idx ON public.entity_identity_reviews USING btree (entity_id) WHERE (entity_id IS NOT NULL)",
       "entity_identity_reviews_pkey": "CREATE UNIQUE INDEX entity_identity_reviews_pkey ON public.entity_identity_reviews USING btree (decision_id)",
+      "episode_enrollments_epoch_key": "CREATE UNIQUE INDEX episode_enrollments_epoch_key ON public.episode_enrollments USING btree (epoch)",
+      "episode_enrollments_pkey": "CREATE UNIQUE INDEX episode_enrollments_pkey ON public.episode_enrollments USING btree (source_incarnation)",
+      "episode_evidence_expiry": "CREATE INDEX episode_evidence_expiry ON public.episode_evidence USING btree (epoch, expires_at)",
+      "episode_evidence_parent": "CREATE INDEX episode_evidence_parent ON public.episode_evidence USING btree (epoch, ((data ->> 'parent_run_id'::text)))",
+      "episode_evidence_pkey": "CREATE UNIQUE INDEX episode_evidence_pkey ON public.episode_evidence USING btree (epoch, event_id, variant_hash)",
+      "episode_evidence_run": "CREATE INDEX episode_evidence_run ON public.episode_evidence USING btree (epoch, ((data ->> 'run_id'::text)))",
+      "episode_evidence_skill": "CREATE INDEX episode_evidence_skill ON public.episode_evidence USING btree (epoch, ((data ->> 'skill_id'::text)), ((data ->> 'revision'::text)))",
+      "episode_evidence_snapshot": "CREATE INDEX episode_evidence_snapshot ON public.episode_evidence USING btree (epoch, revision)",
+      "episode_evidence_test": "CREATE INDEX episode_evidence_test ON public.episode_evidence USING btree (epoch, ((data ->> 'test_id'::text)), ((data ->> 'error_code'::text)))",
+      "episode_evidence_tool": "CREATE INDEX episode_evidence_tool ON public.episode_evidence USING btree (epoch, ((data ->> 'tool'::text)), ((data ->> 'status'::text)))",
+      "episode_replay_seals_pkey": "CREATE UNIQUE INDEX episode_replay_seals_pkey ON public.episode_replay_seals USING btree (epoch, locator)",
+      "episode_source_cleanup_claims_expires_idx": "CREATE INDEX episode_source_cleanup_claims_expires_idx ON public.episode_source_cleanup_claims USING btree (expires_at)",
+      "episode_source_cleanup_claims_pkey": "CREATE UNIQUE INDEX episode_source_cleanup_claims_pkey ON public.episode_source_cleanup_claims USING btree (source_incarnation)",
       "eval_candidates_pkey": "CREATE UNIQUE INDEX eval_candidates_pkey ON public.eval_candidates USING btree (id)",
       "eval_capture_failures_pkey": "CREATE UNIQUE INDEX eval_capture_failures_pkey ON public.eval_capture_failures USING btree (id)",
       "eval_contradictions_cache_expires_idx": "CREATE INDEX eval_contradictions_cache_expires_idx ON public.eval_contradictions_cache USING btree (expires_at)",
@@ -1545,7 +1589,7 @@
       "idx_facts_entity_active": "CREATE INDEX idx_facts_entity_active ON public.facts USING btree (source_id, entity_slug, valid_from DESC) WHERE (expired_at IS NULL)",
       "idx_facts_extract_conversation_session": "CREATE INDEX idx_facts_extract_conversation_session ON public.facts USING btree (source_id, source_session) WHERE (source ~~ 'cli:extract-conversation-facts%'::text)",
       "idx_facts_fence_key": "CREATE UNIQUE INDEX idx_facts_fence_key ON public.facts USING btree (source_id, source_markdown_slug, row_num) WHERE (row_num IS NOT NULL)",
-      "idx_facts_fts": "CREATE INDEX idx_facts_fts ON public.facts USING gin (to_tsvector('english'::regconfig, ((fact || ' '::text) || replace(COALESCE(entity_slug, ''::text), '-'::text, ' '::text)))) WHERE (expired_at IS NULL)",
+      "idx_facts_fts": "CREATE INDEX idx_facts_fts ON public.facts USING gin (((to_tsvector('english'::regconfig, ((fact || ' '::text) || replace(COALESCE(entity_slug, ''::text), '-'::text, ' '::text))) ||\nCASE\n    WHEN (length(to_tsvector('english'::regconfig, \"substring\"(entity_slug, '/([^/-]+)(?:-[^/]*)?$'::text))) = 1) THEN ts_delete(to_tsvector('english'::regconfig, \"substring\"(entity_slug, '/([^/-]+)(?:-[^/]*)?$'::text)), tsvector_to_array(to_tsvector('english'::regconfig, ((fact || ' '::text) || replace(COALESCE(entity_slug, ''::text), '-'::text, ' '::text)))))\n    ELSE ''::tsvector\nEND))) WHERE (expired_at IS NULL)",
       "idx_facts_ontology_stint_dedup": "CREATE UNIQUE INDEX idx_facts_ontology_stint_dedup ON public.facts USING btree (source_id, entity_slug, dimension, value_hash, source_markdown_slug, valid_from) WHERE (dimension IS NOT NULL)",
       "idx_facts_session": "CREATE INDEX idx_facts_session ON public.facts USING btree (source_id, source_session, created_at DESC) WHERE (expired_at IS NULL)",
       "idx_facts_since": "CREATE INDEX idx_facts_since ON public.facts USING btree (source_id, created_at DESC) WHERE (expired_at IS NULL)",
@@ -1764,6 +1808,7 @@
       "pages_safe_chunk_pending_idx": "CREATE INDEX pages_safe_chunk_pending_idx ON public.pages USING btree (source_id) WHERE (chunker_version < 4)",
       "pages_segmented_body_bytes_idx": "CREATE INDEX pages_segmented_body_bytes_idx ON public.pages USING btree (body_bytes) WHERE (body_storage = 'segmented'::text)",
       "pages_source_created_idx": "CREATE INDEX pages_source_created_idx ON public.pages USING btree (source_id, created_at) WHERE (deleted_at IS NULL)",
+      "pages_source_lower_path_idx": "CREATE INDEX pages_source_lower_path_idx ON public.pages USING btree (source_id, lower(replace(source_path, chr(92), '/'::text))) WHERE (source_path IS NOT NULL)",
       "pages_source_path_idx": "CREATE INDEX pages_source_path_idx ON public.pages USING btree (source_path) WHERE (source_path IS NOT NULL)",
       "pages_source_path_name_idx": "CREATE INDEX pages_source_path_name_idx ON public.pages USING btree (source_id, regexp_replace(replace(btrim(source_path), chr(92), '/'::text), '^.*/'::text, ''::text)) WHERE (source_path IS NOT NULL)",
       "pages_source_slug_key": "CREATE UNIQUE INDEX pages_source_slug_key ON public.pages USING btree (source_id, slug)",
@@ -2485,6 +2530,13 @@
         ],
         "flags": "relkind=r rls=false force_rls=false"
       },
+      "conversation_publication_clock": {
+        "columns": [
+          "1 page_id integer/int4 NOT NULL",
+          "2 seq bigint/int8 NOT NULL"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
       "core_edit_notices": {
         "columns": [
           "1 id bigint/int8 NOT NULL DEFAULT nextval('core_edit_notices_id_seq'::regclass)",
@@ -2847,6 +2899,51 @@
           "12 git_blob text/text NULL",
           "13 evidence jsonb/jsonb NULL",
           "14 git_export text/text NULL"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
+      "episode_enrollments": {
+        "columns": [
+          "1 source_incarnation uuid/uuid NOT NULL",
+          "2 epoch text/text NOT NULL",
+          "3 project text/text NOT NULL",
+          "4 tenant text/text NOT NULL",
+          "5 room text/text NOT NULL",
+          "6 policy_hash text/text NOT NULL",
+          "7 revision bigint/int8 NOT NULL DEFAULT 0",
+          "8 removal_epoch bigint/int8 NOT NULL DEFAULT 0",
+          "9 mode text/text NOT NULL DEFAULT 'enabled'::text",
+          "10 state jsonb/jsonb NOT NULL DEFAULT '{}'::jsonb"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
+      "episode_evidence": {
+        "columns": [
+          "1 epoch text/text NOT NULL",
+          "2 event_id text/text NOT NULL",
+          "3 variant_hash text/text NOT NULL",
+          "4 revision bigint/int8 NOT NULL",
+          "5 data jsonb/jsonb NOT NULL",
+          "6 expires_at timestamp with time zone/timestamptz NOT NULL"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
+      "episode_replay_seals": {
+        "columns": [
+          "1 epoch text/text NOT NULL",
+          "2 locator bytea/bytea NOT NULL"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
+      "episode_source_cleanup_claims": {
+        "columns": [
+          "1 source_incarnation uuid/uuid NOT NULL",
+          "2 claim_id uuid/uuid NOT NULL",
+          "3 source_id text/text NOT NULL",
+          "4 operation text/text NOT NULL",
+          "5 holder text/text NOT NULL",
+          "6 claimed_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()",
+          "7 expires_at timestamp with time zone/timestamptz NOT NULL"
         ],
         "flags": "relkind=r rls=true force_rls=false"
       },
