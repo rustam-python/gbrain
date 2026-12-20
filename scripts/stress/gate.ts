@@ -37,8 +37,14 @@ const ROOT = resolve(import.meta.dir, '..', '..');
 export const GATE_SHARD_BUDGET_MS = 12 * 60_000;
 export const GATE_UNMEASURED_QUANTILE = 0.95;
 /** Conservative floors when a fork's stale CI cache lacks an unmeasured heavy arms or slow suite. */
-export const GATE_UNMEASURED_ARM_FLOOR_MS = 200_000;
+export const GATE_UNMEASURED_ARM_FLOOR_MS = 120_000;
 export const GATE_UNMEASURED_SLOW_FLOOR_MS = 300_000;
+/** Observed heavy unmeasured arms files (201-267s/iteration on GitHub runners) that would blow a 35m shard at the arms floor. */
+export const GATE_HEAVY_ARM_FLOORS: Record<string, number> = {
+  'test/concurrent-facts-consistency.test.ts': 270_000,
+  'test/purge-derived-facts-resurrection-12022.test.ts': 270_000,
+  'test/household-replace-blank-selector.test.ts': 270_000,
+};
 /** Cap per-shard iterations for slow PR stress files so stale master weights cannot push one shard past stress.yml's 35m cap. */
 export const GATE_MAX_CHUNK_ITERATIONS = 3;
 export const GATE_SPLIT_MIN_FILE_MS = 3 * 60_000;
@@ -130,6 +136,7 @@ export function planGate(root: string, input: GatePlanInput, weights = loadWeigh
   const { stress, notStressed } = classify(root, files, weights, GATE_UNMEASURED_QUANTILE, {
     armsMs: GATE_UNMEASURED_ARM_FLOOR_MS,
     slowMs: GATE_UNMEASURED_SLOW_FLOOR_MS,
+    files: GATE_HEAVY_ARM_FLOORS,
   });
   let budgetMs = GATE_SHARD_BUDGET_MS;
   let shards = planShards(stress, DEFAULT_ITERATIONS, GATE_SHARD_BUDGET_MS);

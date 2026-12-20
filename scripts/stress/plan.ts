@@ -396,7 +396,7 @@ export function mineStressIterations(logs: string[]): Map<string, number> {
  * Measured milliseconds for one iteration of `file` in `profile`: a measured stress iteration first, else the lane's
  * weight, else the lane's `unmeasured` quantile (p75 unless the caller asks for a more conservative one).
  */
-export interface FallbackFloors { armsMs?: number; slowMs?: number }
+export interface FallbackFloors { armsMs?: number; slowMs?: number; files?: Record<string, number> }
 
 export function iterationEstimateMs(file: string, profile: ProfileName, w: Weights, unmeasured = 0.75, floors?: FallbackFloors): number {
   if (stressNeedsAddon(file)) {
@@ -407,11 +407,12 @@ export function iterationEstimateMs(file: string, profile: ProfileName, w: Weigh
   }
   const stressed = w.stress?.get(file);
   if (stressed !== undefined) return stressed;
+  const fileFloor = floors?.files?.[file] ?? 0;
   switch (profile) {
-    case 'postgres-arm': return w.arms.get(file) ?? Math.max(quantile([...w.arms.values()], unmeasured), floors?.armsMs ?? 0);
+    case 'postgres-arm': return w.arms.get(file) ?? Math.max(quantile([...w.arms.values()], unmeasured), floors?.armsMs ?? 0, fileFloor);
     case 'e2e': return w.e2e.get(file) ?? quantile([...w.e2e.values()], unmeasured);
     case 'serial': return (w.serialSeconds.get(file) ?? quantile([...w.serialSeconds.values()], unmeasured, 30)) * 1000;
-    case 'slow': return w.unit.get(file) ?? Math.max(SPECIAL_FILES[file]?.timeoutMs ?? 120_000, floors?.slowMs ?? 0);
+    case 'slow': return w.unit.get(file) ?? Math.max(SPECIAL_FILES[file]?.timeoutMs ?? 120_000, floors?.slowMs ?? 0, fileFloor);
     default: return w.unit.get(file) ?? quantile([...w.unit.values()], unmeasured);
   }
 }

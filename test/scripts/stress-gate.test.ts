@@ -97,19 +97,24 @@ describe('gate plan', () => {
   test('gate planning floors unmeasured heavy arms and slow files against a stale fork cache', () => {
     const armBody = "for (const b of testBackends()) describe(b, () => { test('x', () => {}); });\n";
     const { root, base } = repo({
-      'test/postgres-unit-arms.txt': 'test/heavy-arm.test.ts\n',
+      'test/postgres-unit-arms.txt': 'test/heavy-arm.test.ts\ntest/purge-derived-facts-resurrection-12022.test.ts\n',
       'test/heavy-arm.test.ts': armBody,
+      'test/purge-derived-facts-resurrection-12022.test.ts': armBody,
       'test/entity-card-perf.slow.test.ts': "test('slow', () => {});\n",
     });
     const head = commit(root, {
       'test/heavy-arm.test.ts': armBody.replace("'x'", "'y'"),
+      'test/purge-derived-facts-resurrection-12022.test.ts': armBody.replace("'x'", "'z'"),
       'test/entity-card-perf.slow.test.ts': "test('slow2', () => {});\n",
     });
     const plan = isPlan(planGate(root, { event: 'pull_request', baseSha: base, headSha: head }, {
       unit: new Map(), serialSeconds: new Map(), e2e: new Map(), arms: new Map(),
     }));
     expect(plan.files.find(f => f.file === 'test/heavy-arm.test.ts')).toMatchObject({
-      profile: 'postgres-arm', estimateMs: 10 * (200_000 + 3000),
+      profile: 'postgres-arm', estimateMs: 10 * (120_000 + 3000),
+    });
+    expect(plan.files.find(f => f.file === 'test/purge-derived-facts-resurrection-12022.test.ts')).toMatchObject({
+      profile: 'postgres-arm', estimateMs: 10 * (270_000 + 3000),
     });
     expect(plan.files.find(f => f.file === 'test/entity-card-perf.slow.test.ts')).toMatchObject({
       profile: 'slow', estimateMs: 10 * (300_000 + 3000),
