@@ -11,6 +11,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { decodeDeepResearchId } from '../core/deep-research-id.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { inspectSlugLineAnchor } from '../core/line-anchors.ts';
+import { resolveScopedReadTimeoutMs, SCOPED_READ_TIMEOUT_DEFAULT_MS } from '../core/mcp-scoped-timeout.ts';
 import type { Operation, OperationMeta } from '../core/ops/contract.ts';
 import { normalizeOptionalParams } from './validate-params.ts';
 import { OPERATION_MANIFEST } from '../core/operation-manifest.generated.ts';
@@ -50,7 +51,7 @@ export {
 };
 
 export const SCOPED_MAX_MCP_READS_PER_ATTEMPT = 20;
-export const SCOPED_READ_TIMEOUT_MS = 5_000;
+export const SCOPED_READ_TIMEOUT_MS = SCOPED_READ_TIMEOUT_DEFAULT_MS;
 export const SCOPED_MAX_RESULT_BYTES = 64 * 1024;
 export const SCOPED_MAX_HTTP_BODY_BYTES = 256 * 1024;
 
@@ -878,7 +879,8 @@ export async function enforceScopedToolCall(
     return scopeErrorToToolResult(err);
   };
 
-  const preTimeoutMs = resolveScopedCap(scopedCtx.grant?.read_timeout_ms, SCOPED_READ_TIMEOUT_MS, SCOPED_READ_TIMEOUT_MS);
+  const serverTimeoutMs = resolveScopedReadTimeoutMs(scopedCtx.config);
+  const preTimeoutMs = resolveScopedCap(scopedCtx.grant?.read_timeout_ms, serverTimeoutMs, serverTimeoutMs);
   if (preTimeoutMs <= 0) return fail('TIMEOUT', 'error');
 
   const authzOutcome = await runScopedWithTimeout(() => evaluateScopedAuthz(toolName, safeParams, scopedCtx), preTimeoutMs);
@@ -887,7 +889,7 @@ export async function enforceScopedToolCall(
   if (!authz.ok) return fail(authz.error.code, 'deny', authz.grant, authz.token_sha256);
 
   const { grant } = authz;
-  const totalTimeoutMs = resolveScopedCap(grant.read_timeout_ms, SCOPED_READ_TIMEOUT_MS, SCOPED_READ_TIMEOUT_MS);
+  const totalTimeoutMs = resolveScopedCap(grant.read_timeout_ms, serverTimeoutMs, serverTimeoutMs);
   const remainingTimeoutMs = totalTimeoutMs - (Date.now() - startedMs);
   if (totalTimeoutMs <= 0 || remainingTimeoutMs <= 0) return fail('TIMEOUT', 'error', grant, authz.token_sha256);
 
@@ -1040,6 +1042,7 @@ export function createScopedHttpPreAuthMiddleware(opts: {
   strictScopedOnly?: boolean;
   disallowedTokenSha256?: string;
   now?: () => number;
+  config?: Record<string, unknown>;
 }) {
   const budget = resolveStoreBudget(opts.grantStore, opts.budget);
   const baseMaxBodyBytes = resolveScopedCap(opts.maxBodyBytes, SCOPED_MAX_HTTP_BODY_BYTES, SCOPED_MAX_HTTP_BODY_BYTES);
@@ -1048,6 +1051,7 @@ export function createScopedHttpPreAuthMiddleware(opts: {
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const startedMs = Date.now();
+    const serverTimeoutMs = resolveScopedReadTimeoutMs(opts.config);
     let tokenSha256: string | undefined;
     let grant: ScopedCapabilityGrant | null = null;
     const fail = (code: ScopeErrorCode, outcome: 'deny' | 'error' = 'deny', close = false, bytes?: number) => {
@@ -1074,7 +1078,7 @@ export function createScopedHttpPreAuthMiddleware(opts: {
       if (opts.strictScopedOnly) enforceNoStoreHeader(res);
       const lookupOutcome = await runScopedWithTimeout(
         () => Promise.resolve(opts.grantStore.lookupByTokenSha256(extracted.token_sha256)),
-        SCOPED_READ_TIMEOUT_MS,
+        serverTimeoutMs,
       );
       if (lookupOutcome.status !== 'ok') { fail(lookupOutcome.status === 'timeout' ? 'TIMEOUT' : 'DENIED', 'error'); return; }
       grant = lookupOutcome.value;
@@ -1111,7 +1115,7 @@ export function createScopedHttpPreAuthMiddleware(opts: {
         (req as unknown as { body: unknown }).body = parsedBody;
       } else if (req.method === 'POST') {
         if (req.readableEnded) { fail('DENIED', 'deny', true, 0); return; }
-        const readTimeout = resolveScopedCap(grant.read_timeout_ms, SCOPED_READ_TIMEOUT_MS, SCOPED_READ_TIMEOUT_MS);
+        const readTimeout = resolveScopedCap(grant.read_timeout_ms, serverTimeoutMs, serverTimeoutMs);
         if (readTimeout <= 0) { fail('TIMEOUT', 'error', true); return; }
         const streamed = await readBoundedStreamBody(req, bodyCap, readTimeout);
         if (streamed.status !== 'ok') {
@@ -1137,6 +1141,7 @@ export function createScopedHttpPreAuthMiddleware(opts: {
         budget,
         auditSink: opts.auditSink,
         now: opts.now,
+        ...(opts.config !== undefined ? { config: opts.config } : {}),
       } satisfies ScopedGrantContext;
       (req as unknown as Record<string, unknown>).auth = {
         token: extracted.token,

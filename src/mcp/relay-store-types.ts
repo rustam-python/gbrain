@@ -304,6 +304,8 @@ export interface RelayStoreStats {
 
 export interface CreateRelayStoreOptions {
   dbPath: string;
+  /** Server default and ceiling (ms) for grant `read_timeout_ms` (100..300000); when omitted, GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS or 5000 applies. */
+  readTimeoutMs?: number;
   auditSink?: RelayAuditSink;
   budget?: ScopedAttemptBudget;
   now?: () => number;
