@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { withEnv } from './helpers/with-env.ts';
 import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -630,5 +631,51 @@ describe('Fail-closed L1 secret scanning (B1a) and sanitized SECRET_BLOCKED audi
     const replayedNewGrant = await store.grantStore.lookupByTokenSha256(oldSha2);
     expect(replayedNewGrant).not.toBeNull();
     expect(replayedNewGrant!.revoked_at_ms).toBe(0);
+  });
+});
+
+describe('RelayStore read timeout configuration', () => {
+  test('readTimeoutMs sets default and max grant read_timeout_ms; default stays 5000', async () => {
+    const defStore = trackStore(createRelayStore({ dbPath: ':memory:' }));
+    const baseInput = {
+      namespace_id: generateOpaqueId128(),
+      agent_id: 'worker-01',
+      worker_id: 'worker-01',
+      allowed_source_ids: ['synth-botany'],
+      ttl_ms: 120_000,
+    };
+    const defIssued = defStore.issueGrant(baseInput);
+    expect(defIssued.grant.read_timeout_ms).toBe(5_000);
+    expect(() => defStore.issueGrant({ ...baseInput, read_timeout_ms: 5_001 })).toThrow(RelayStoreError);
+
+    const cfgStore = trackStore(createRelayStore({ dbPath: ':memory:', readTimeoutMs: 60_000 }));
+    const defOfCfg = cfgStore.issueGrant(baseInput);
+    expect(defOfCfg.grant.read_timeout_ms).toBe(60_000);
+
+    const narrowed = cfgStore.issueGrant({ ...baseInput, read_timeout_ms: 30_000 });
+    expect(narrowed.grant.read_timeout_ms).toBe(30_000);
+
+    try {
+      cfgStore.issueGrant({ ...baseInput, read_timeout_ms: 60_001 });
+      throw new Error('expected 60_001 to be rejected');
+    } catch (e) {
+      expect(e).toBeInstanceOf(RelayStoreError);
+      expect((e as InstanceType<typeof RelayStoreError>).code).toBe('INVALID_INPUT');
+    }
+    const full = await cfgStore.grantStore.lookupByTokenSha256(hashBearerToken(narrowed.token!));
+    expect(full).not.toBeNull();
+    expect(() => cfgStore.putGrant({ ...full!, read_timeout_ms: 60_001 })).toThrow(RelayStoreError);
+    expect(() => cfgStore.putGrant({ ...full!, read_timeout_ms: 60_000 })).not.toThrow();
+
+    const fallbackStore = trackStore(createRelayStore({ dbPath: ':memory:', readTimeoutMs: 0 }));
+    expect(fallbackStore.issueGrant(baseInput).grant.read_timeout_ms).toBe(5_000);
+
+    await withEnv({ GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: '25000' }, () => {
+      const envStore = trackStore(createRelayStore({ dbPath: ':memory:' }));
+      expect(envStore.issueGrant(baseInput).grant.read_timeout_ms).toBe(25_000);
+      const explicitStore = trackStore(createRelayStore({ dbPath: ':memory:', readTimeoutMs: 60_000 }));
+      expect(explicitStore.issueGrant(baseInput).grant.read_timeout_ms).toBe(60_000);
+      expect(cfgStore.issueGrant({ ...baseInput, namespace_id: generateOpaqueId128() }).grant.read_timeout_ms).toBe(60_000);
+    });
   });
 });

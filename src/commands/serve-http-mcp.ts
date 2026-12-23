@@ -67,7 +67,8 @@ import { withRequestConfigSnapshot } from '../core/config-snapshot.ts';
 import { withBearerScopeHint } from './serve-http-oauth.ts';
 import { mcpForegroundMiddleware } from '../core/foreground-activity.ts';
 import type { ServeHttpContext } from './serve-http.ts';
-import { clampScopedBodyBytes, createScopedHttpPreAuthMiddleware, filterToolsForScopedGrant, recordScopedAuditEvent, resolveScopedCap, runScopedWithTimeout, sanitizedScopeError, SCOPED_MAX_HTTP_BODY_BYTES, SCOPED_READ_TIMEOUT_MS, validateScopedGrantPolicy, type ScopedGrantContext, type ScopedGrantStore } from '../mcp/scope-middleware.ts';
+import { resolveScopedReadTimeoutMs } from '../core/mcp-scoped-timeout.ts';
+import { clampScopedBodyBytes, createScopedHttpPreAuthMiddleware, filterToolsForScopedGrant, recordScopedAuditEvent, resolveScopedCap, runScopedWithTimeout, sanitizedScopeError, SCOPED_MAX_HTTP_BODY_BYTES, validateScopedGrantPolicy, type ScopedGrantContext, type ScopedGrantStore } from '../mcp/scope-middleware.ts';
 import type { RelayAuditSink } from '../mcp/audit-receipts.ts';
 export type { ScopedGrantStore, RelayAuditSink };
 
@@ -185,7 +186,7 @@ export function mountMcp(app: Express, ctx: ServeHttpContext): void {
     requireBearerAuth({ verifier: mcpVerifier, resourceMetadataUrl }), ['read', 'write'],
   );
   const scopedPreAuth = ctx.scopedGrants
-    ? createScopedHttpPreAuthMiddleware({ grantStore: ctx.scopedGrants, budget: ctx.scopedGrants.budget, auditSink: ctx.relayAudit, disallowedTokenSha256: ctx.relayAdminTokenHash })
+    ? createScopedHttpPreAuthMiddleware({ grantStore: ctx.scopedGrants, budget: ctx.scopedGrants.budget, auditSink: ctx.relayAudit, disallowedTokenSha256: ctx.relayAdminTokenHash, config: ctx.config as unknown as Record<string, unknown> })
     : (req: Request, res: Response, next: NextFunction) => {
         if (ctx.relayAdminTokenHash && typeof req.headers.authorization === 'string') {
           const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization.trim());
@@ -376,7 +377,8 @@ async function listMcpTools(ctx: ServeHttpContext, state: McpRequestState) {
       recordScopedAuditEvent(state.scopedGrant, 'tools/list', 'deny', err.code, undefined, startTime);
       throw new McpError(ErrorCode.InvalidRequest, JSON.stringify(err), err);
     }
-    const timeoutMs = resolveScopedCap(grant.read_timeout_ms, SCOPED_READ_TIMEOUT_MS, SCOPED_READ_TIMEOUT_MS);
+    const serverTimeoutMs = resolveScopedReadTimeoutMs(config);
+    const timeoutMs = resolveScopedCap(grant.read_timeout_ms, serverTimeoutMs, serverTimeoutMs);
     const outcome = await runScopedWithTimeout(async () => {
       const [gDisabled, spMode] = await Promise.all([
         disabledOpsForPublishGates(engine, config, { transport: 'http', checkCaller: true }),

@@ -1,0 +1,4 @@
+---
+kind: add
+---
+New: the timeout for read-only scoped (Level 1) MCP tools — search, query, get_page and fetch — can be raised above the 5 second default on setups where a slow database or local model answers later. Set mcp.scoped_read_timeout_ms in ~/.gbrain/config.json (for example gbrain config set mcp.scoped_read_timeout_ms 30000, integer milliseconds from 100 to 300000) or export GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS, which wins over the file value. Without either, nothing changes: the default and ceiling stay 5000 ms. The configured value is also the default for new grants issued without read_timeout_ms and the maximum read_timeout_ms they may request. A grant that already carries an explicit read_timeout_ms keeps that value until it is narrowed or re-issued; restart gbrain serve after changing the file setting (the env var is read per request).

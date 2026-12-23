@@ -12,6 +12,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { runConfig } from '../src/commands/config.ts';
+import { loadConfig, loadConfigFileOnly } from '../src/core/config.ts';
+import { resolveScopedReadTimeoutMs } from '../src/core/mcp-scoped-timeout.ts';
 import { configAllowsUnverifiedRemote } from '../src/core/workspace-push.ts';
 import {
   BACKUP_INTERVAL_DAYS_DEFAULT,
@@ -612,4 +614,61 @@ describe('config set — self_upgrade.* keys are FILE-plane canonical (#5489)', 
       });
     });
   }
+});
+
+describe('config set — mcp.scoped_read_timeout_ms file-plane key', () => {
+  async function captureErrExit(fn: () => Promise<void>): Promise<{ err: string; exitCode: number | undefined }> {
+    const origErr = console.error;
+    const origExit = process.exit;
+    let err = '';
+    let exitCode: number | undefined;
+    console.error = (...a: unknown[]) => { err += a.map(String).join(' ') + '\n'; };
+    (process as { exit: unknown }).exit = ((code?: number) => {
+      exitCode = code ?? 0;
+      throw new Error('__exit__');
+    }) as unknown as typeof process.exit;
+    try {
+      await fn();
+    } catch (e) {
+      if (!(e instanceof Error) || e.message !== '__exit__') throw e;
+    } finally {
+      console.error = origErr;
+      process.exit = origExit;
+    }
+    return { err, exitCode };
+  }
+
+  test('set writes nested mcp.scoped_read_timeout_ms, refuses out-of-range without touching file, unset restores 5s default', async () => {
+    const parent = mkdtempSync(join(tmpdir(), 'gb-cfg-scoped-to-'));
+    try {
+      await withEnv({ GBRAIN_HOME: parent, GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: undefined }, async () => {
+        const cfgPath = join(parent, '.gbrain', 'config.json');
+        const out = await captureLog(() => runConfig(noEngine, ['set', 'mcp.scoped_read_timeout_ms', '60000']));
+        expect(out).toContain('file plane');
+        const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcp?: { scoped_read_timeout_ms?: unknown } };
+        expect(cfg.mcp?.scoped_read_timeout_ms).toBe(60_000);
+        expect(resolveScopedReadTimeoutMs(loadConfigFileOnly())).toBe(60_000);
+
+        const getEngine = { getConfig: async () => null } as unknown as BrainEngine;
+        await withEnv({ GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: '45000' }, async () => {
+          expect(loadConfig()?.mcp?.scoped_read_timeout_ms).toBe(45_000);
+          const getOut = await captureLog(() => runConfig(getEngine, ['get', 'mcp.scoped_read_timeout_ms']));
+          expect(getOut.trim()).toBe('45000');
+        });
+
+        for (const bad of ['50', '300001', '0', 'abc', '1.5']) {
+          const r = await captureErrExit(() => runConfig(noEngine, ['set', 'mcp.scoped_read_timeout_ms', bad]));
+          expect(r.exitCode).toBe(1);
+          const after = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcp?: { scoped_read_timeout_ms?: unknown } };
+          expect(after.mcp?.scoped_read_timeout_ms).toBe(60_000);
+        }
+
+        const unsetOut = await captureLog(() => runConfig(noEngine, ['unset', 'mcp.scoped_read_timeout_ms']));
+        expect(unsetOut).toContain('Unset mcp.scoped_read_timeout_ms');
+        expect(resolveScopedReadTimeoutMs(loadConfigFileOnly())).toBe(5_000);
+      });
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
 });

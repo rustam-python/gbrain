@@ -2589,6 +2589,7 @@
     "mcp.publish_skills",
     "mcp.publish_skills_prompted",
     "mcp.result_rows",
+    "mcp.scoped_read_timeout_ms",
     "mcp.skills_dir",
     "mcp.stdio_may_act_for",
     "mcp.stdio_member",

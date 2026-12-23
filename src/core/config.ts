@@ -9,6 +9,7 @@ import { dotenvValuesForKey } from './env-trust.ts';
 import { REMOTE_PRIVATE_PAGES_KEY } from './search/private-visibility.ts';
 import { RUNTIME_READER_CONFIG_KEYS } from './config-runtime-keys.ts';
 import { mergeServeCliSocket, mergeServeVectorPrewarm } from './published-config.ts';
+import { parseScopedReadTimeoutMs, SCOPED_READ_TIMEOUT_ENV } from './mcp-scoped-timeout.ts';
 export { MERGED_CONFIG_BY_ENGINE } from './published-config.ts';
 
 /**
@@ -538,6 +539,8 @@ export interface GBrainConfig {
      * the initialize response byte-identical to the canonical contract.
      */
     instructions?: string;
+    /** Scoped Level 1 read timeout default & ceiling (ms, 100..300000, default 5000; grants may narrow it); GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS overrides. */
+    scoped_read_timeout_ms?: number;
     /** I1: the profile `gbrain setup` registers per harness (full, or starter listing verbs); unset = shipped default (core/mcp-registration.ts). */
     default_surface_claude_code?: 'core' | 'starter' | 'full'; default_surface_codex?: 'core' | 'starter' | 'full'; default_surface_hermes?: 'core' | 'starter' | 'full';
     /**
@@ -760,8 +763,10 @@ export function loadConfig(): GBrainConfig | null {
     : fileConfig?.engine || (fileConfig?.database_path ? 'pglite' : 'postgres');
 
   // Merge: env vars override config file. READ only — never mutate process.env.
+  const scopedReadEnvMs = parseScopedReadTimeoutMs(process.env[SCOPED_READ_TIMEOUT_ENV]);
   const merged = {
     ...fileConfig,
+    ...(scopedReadEnvMs !== undefined ? { mcp: { ...(fileConfig?.mcp ?? {}), scoped_read_timeout_ms: scopedReadEnvMs } } : {}),
     engine: inferredEngine,
     ...(dbUrl ? { database_url: dbUrl } : {}),
     ...(dbUrl ? { database_path: undefined } : {}),
@@ -1686,6 +1691,7 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = [
   'mcp.publish_skills',
   'mcp.publish_skills_prompted',
   'mcp.skills_dir',
+  'mcp.scoped_read_timeout_ms',
   // MCP advisor publishing (#2180): separate gate from publish_skills because
   // the advisor exposes operational diagnostics (version/jobs/key presence),
   // not prose skills. Default OFF; read-only over MCP.

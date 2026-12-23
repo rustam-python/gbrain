@@ -73,6 +73,7 @@ const FILE_PLANE_DOTTED_KEYS: ReadonlySet<string> = new Set([
   // transports build their initialize response from loadConfig()); the
   // `mcp.` prefix made a DB-plane write accepted and silently ignored.
   'mcp.instructions',
+  'mcp.scoped_read_timeout_ms',
   // #5232: the CLI resolves its write wait before choosing a transport, engine-free.
   'persistence.write_wait_ms',
   // Engine graduation opt-out: the pre-connect migrate router reads it engine-free.
@@ -635,6 +636,9 @@ async function setFilePlaneKey(key: string, value: string, tail: string[]): Prom
     cfg.mcp = { ...(cfg.mcp ?? {}), [key.slice('mcp.'.length)]: value };
     saveConfig(cfg);
     console.log(`Set ${key} = ${value} (file plane: ~/.gbrain/config.json). gbrain setup uses it for new entries${key === 'mcp.default_surface_codex' ? ', and its next run moves Codex entries that follow the default; an entry pinned with --surface stays as it is' : '; an existing entry keeps its surface until you re-run setup with --surface'}.`);
+  } else if (key === 'mcp.scoped_read_timeout_ms') {
+    try { console.log((await import('./config/scoped-read-timeout.ts')).setScopedReadTimeoutConfig(cfg, value, saveConfig)); }
+    catch (e) { console.error(`[config] ${(e as Error).message}`); process.exit(1); }
   } else if (key === 'mcp.instructions') {
     // #4748: deployment identity appended to the MCP initialize contract.
     // Takes effect on the next `gbrain serve` start (the response is

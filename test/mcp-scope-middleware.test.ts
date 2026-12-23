@@ -4,6 +4,7 @@ import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express, { type Request, type Response } from 'express';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { resolveScopedReadTimeoutMs } from '../src/core/mcp-scoped-timeout.ts';
 import { withEnv } from './helpers/with-env.ts';
 import { resolveExcludePrivatePages, withCallerAccess } from '../src/core/search/private-visibility.ts';
 import { encodeDeepResearchId } from '../src/core/deep-research-id.ts';
@@ -29,6 +30,7 @@ import {
   isToolAllowedByScopedGrant,
   resolveScopedCap,
   SCOPED_ALLOWED_READ_OPS,
+  SCOPED_READ_TIMEOUT_MS,
   type ScopedCapabilityGrant,
   type ScopedGrantContext,
   validateScopedGrantPolicy,
@@ -101,6 +103,113 @@ describe('Level 1 4-tool allowlist, grant policy, and store invariants', () => {
     expect(resolveScopedCap(Number.POSITIVE_INFINITY, 5000)).toBe(5000);
     expect(resolveScopedCap(undefined, 5000)).toBe(5000);
     expect(resolveScopedCap(1500, 5000)).toBe(1500);
+  });
+
+  test('resolveScopedReadTimeoutMs: env > mcp.scoped_read_timeout_ms > 5s default, strict range 100..300000 with tier fall-through', () => {
+    expect(resolveScopedReadTimeoutMs(undefined, {})).toBe(5_000);
+    expect(SCOPED_READ_TIMEOUT_MS).toBe(5_000);
+    expect(resolveScopedReadTimeoutMs({}, {})).toBe(5_000);
+    expect(resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: 60_000 } }, {})).toBe(60_000);
+    expect(resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: '25000' } }, {})).toBe(25_000);
+    expect(resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: 60_000 } }, { GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: '45000' })).toBe(45_000);
+
+    for (const bad of ['', '99', '300001', '0', '-5', '1.5', 'NaN', 'abc', 'Infinity']) {
+      expect(resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: 60_000 } }, { GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: bad })).toBe(60_000);
+      expect(resolveScopedReadTimeoutMs(undefined, { GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: bad })).toBe(5_000);
+    }
+    for (const bad of [99, 300_001, 0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 'abc', null]) {
+      expect(resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: bad } }, {})).toBe(5_000);
+    }
+    expect(resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: 100 } }, {})).toBe(100);
+    expect(resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: 300_000 } }, {})).toBe(300_000);
+  });
+
+  // Authoring gate: (1) observable contract: scoped calls may run past 5s when configured, never past a narrower grant or 5s by default;
+  // (2) regression caught: caller still uses SCOPED_READ_TIMEOUT_MS as hard cap or drops config/env into timeout resolution;
+  // (3) not already covered: existing tests pin grant read_timeout_ms values <=5000 only; (4) no new production-only seam (uses public enforceScopedToolCall/pre-auth).
+  test('scoped read timeout: raised ceiling lets >5s calls finish, grants narrow it, and unset default still stops at 5s', async () => {
+    const okResult = { content: [{ type: 'text' as const, text: '[]' }] };
+    const slowWork = async () => { await new Promise(r => setTimeout(r, 5_200)); return okResult; };
+
+    const runCase = (grantOverrides: Partial<ScopedCapabilityGrant>, config?: Record<string, unknown>) => {
+      const store = createInMemoryScopedGrantStore();
+      const grant = makeGrant({ allowed_source_ids: ['src-a'], ...grantOverrides });
+      store.put(grant);
+      return enforceScopedToolCall(
+        'search',
+        { query: 'canary' },
+        { tokenSha256: grant.token_sha256, grantStore: store, ...(config !== undefined ? { config } : {}) },
+        slowWork,
+      );
+    };
+
+    await withEnv({ GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: undefined }, async () => {
+      const [raised, defaultCut, narrowed] = await Promise.all([
+        runCase({}, { mcp: { scoped_read_timeout_ms: 20_000 } }),
+        runCase({}, undefined),
+        runCase({ read_timeout_ms: 150 }, { mcp: { scoped_read_timeout_ms: 20_000 } }),
+      ]);
+
+      expect(raised.isError).toBeFalsy();
+      expect(JSON.parse(raised.content[0]?.text ?? '')).toEqual([]);
+      expect(defaultCut.isError).toBe(true);
+      expect(parseToolJson(defaultCut).code).toBe('TIMEOUT');
+      expect(narrowed.isError).toBe(true);
+      expect(parseToolJson(narrowed).code).toBe('TIMEOUT');
+    });
+  }, 25_000);
+
+  test('createScopedHttpPreAuthMiddleware: config/env server timeout bounds grant lookup and reaches scopedGrantContext.config', async () => {
+    const token = `preauth-to-${generateOpaqueId128()}`;
+    const baseGrant = makeGrant({ token_sha256: hashBearerToken(token), allowed_source_ids: ['src-a'] });
+    const slowStore = {
+      budget: createInMemoryScopedGrantStore().budget,
+      lookupByTokenSha256: async () => {
+        await new Promise(r => setTimeout(r, 400));
+        return baseGrant;
+      },
+    };
+
+    const runPreAuth = async (opts: { config?: Record<string, unknown> }) => {
+      const mw = createScopedHttpPreAuthMiddleware({ grantStore: slowStore, ...opts });
+      let nextCalled = false;
+      let statusCode = 0;
+      const headers: Record<string, unknown> = {};
+      const req = {
+        method: 'POST', url: '/mcp', originalUrl: '/mcp',
+        headers: { authorization: `Bearer ${token}` },
+        body: { jsonrpc: '2.0', method: 'tools/list' },
+      };
+      const res = {
+        headersSent: false,
+        setHeader(k: string, v: unknown) { headers[k.toLowerCase()] = v; },
+        writeHead(code: number) { statusCode = code; return this; },
+        status(code: number) { statusCode = code; return this; },
+        json(body: unknown) { return body; },
+      };
+      await mw(req as never, res as never, () => { nextCalled = true; });
+      return { nextCalled, statusCode, scopedConfig: (req as unknown as { scopedGrantContext?: ScopedGrantContext }).scopedGrantContext?.config };
+    };
+
+    await withEnv({ GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: undefined }, async () => {
+      const def = await runPreAuth({});
+      expect(def.nextCalled).toBe(true);
+
+      const loweredCfg = await runPreAuth({ config: { mcp: { scoped_read_timeout_ms: 150 } } });
+      expect(loweredCfg.nextCalled).toBe(false);
+      expect(loweredCfg.statusCode).toBe(504);
+
+      const raisedCfg = { mcp: { scoped_read_timeout_ms: 2_000 } };
+      const raisedByCfg = await runPreAuth({ config: raisedCfg });
+      expect(raisedByCfg.nextCalled).toBe(true);
+      expect(raisedByCfg.scopedConfig).toEqual(raisedCfg);
+
+      await withEnv({ GBRAIN_MCP_SCOPED_READ_TIMEOUT_MS: '150' }, async () => {
+        const loweredEnv = await runPreAuth({});
+        expect(loweredEnv.nextCalled).toBe(false);
+        expect(loweredEnv.statusCode).toBe(504);
+      });
+    });
   });
 
   test('query-string bearer tokens fail closed with 401 UNAUTHORIZED + Cache-Control: no-store', () => {

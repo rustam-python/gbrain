@@ -49,6 +49,7 @@ import {
   ScopedAttemptBudget,
   timingSafeEqualHex,
 } from './scope-grant-store.ts';
+import { resolveScopedReadTimeoutMs, SCOPED_READ_TIMEOUT_MIN_MS } from '../core/mcp-scoped-timeout.ts';
 import {
   generateOpaqueId128,
   grantAllowedSources,
@@ -234,6 +235,7 @@ export class RelayStore {
   private readonly maxPerPrincipal: number;
   private readonly maxGlobal: number;
   private readonly maxPayloadBytes: number;
+  private readonly readTimeoutMs: number;
   private readonly defaultMaxFailCount: number;
   private readonly defaultLeaseMs: number;
   private readonly defaultAskDedupTtlMs: number;
@@ -260,6 +262,9 @@ export class RelayStore {
     this.nowFn = opts.now ?? Date.now;
     this.extraSecretNeedles = opts.extraSecretNeedles ? [...opts.extraSecretNeedles] : [];
     this.adminTokenSha256 = opts.adminTokenSha256?.toLowerCase();
+    this.readTimeoutMs = opts.readTimeoutMs !== undefined
+      ? resolveScopedReadTimeoutMs({ mcp: { scoped_read_timeout_ms: opts.readTimeoutMs } }, {})
+      : resolveScopedReadTimeoutMs(undefined);
     const finiteOr = (v: number | undefined, fallback: number): number =>
       typeof v === 'number' && Number.isFinite(v) ? v : fallback;
     this.maxPerNamespace = Math.max(1, Math.floor(finiteOr(opts.quotas?.maxPerNamespace, RELAY_L1_DEFAULT_QUOTA_NAMESPACE)));
@@ -434,7 +439,7 @@ export class RelayStore {
       read_only: true,
       allow_owner_only: false,
       max_reads: g.max_reads ?? SCOPED_MAX_MCP_READS_PER_ATTEMPT,
-      read_timeout_ms: g.read_timeout_ms ?? SCOPED_READ_TIMEOUT_MS,
+      read_timeout_ms: g.read_timeout_ms ?? this.readTimeoutMs,
       max_result_bytes: g.max_result_bytes ?? SCOPED_MAX_RESULT_BYTES,
       max_body_bytes: g.max_body_bytes ?? SCOPED_MAX_HTTP_BODY_BYTES,
       created_at_ms: Number(row.created_at_ms),
@@ -577,7 +582,7 @@ export class RelayStore {
     const requestedGrantId = input.grant_id !== undefined ? validateUrlSegmentIdentifier(input.grant_id, 'grant_id') : undefined;
     const ttlMs = validatePositiveIntInRange(input.ttl_ms, 'ttl_ms', RELAY_L1_MIN_TTL_MS, RELAY_L1_MAX_GRANT_TTL_MS, RELAY_L1_DEFAULT_TTL_MS);
     const maxReads = validatePositiveIntInRange(input.max_reads, 'max_reads', 1, SCOPED_MAX_MCP_READS_PER_ATTEMPT, SCOPED_MAX_MCP_READS_PER_ATTEMPT);
-    const readTimeoutMs = validatePositiveIntInRange(input.read_timeout_ms, 'read_timeout_ms', 100, SCOPED_READ_TIMEOUT_MS, SCOPED_READ_TIMEOUT_MS);
+    const readTimeoutMs = validatePositiveIntInRange(input.read_timeout_ms, 'read_timeout_ms', SCOPED_READ_TIMEOUT_MIN_MS, this.readTimeoutMs, this.readTimeoutMs);
     const maxResultBytes = validatePositiveIntInRange(input.max_result_bytes, 'max_result_bytes', 256, SCOPED_MAX_RESULT_BYTES, SCOPED_MAX_RESULT_BYTES);
     const maxBodyBytes = validatePositiveIntInRange(input.max_body_bytes, 'max_body_bytes', 256, SCOPED_MAX_HTTP_BODY_BYTES, SCOPED_MAX_HTTP_BODY_BYTES);
 
@@ -736,7 +741,7 @@ export class RelayStore {
       throw new RelayStoreError('INVALID_INPUT', 'expires_at_ms must be a positive safe integer.');
     }
     const maxReads = validatePositiveIntInRange(copy.max_reads, 'max_reads', 1, SCOPED_MAX_MCP_READS_PER_ATTEMPT, SCOPED_MAX_MCP_READS_PER_ATTEMPT);
-    const readTimeoutMs = validatePositiveIntInRange(copy.read_timeout_ms, 'read_timeout_ms', 100, SCOPED_READ_TIMEOUT_MS, SCOPED_READ_TIMEOUT_MS);
+    const readTimeoutMs = validatePositiveIntInRange(copy.read_timeout_ms, 'read_timeout_ms', SCOPED_READ_TIMEOUT_MIN_MS, this.readTimeoutMs, this.readTimeoutMs);
     const maxResultBytes = validatePositiveIntInRange(copy.max_result_bytes, 'max_result_bytes', 256, SCOPED_MAX_RESULT_BYTES, SCOPED_MAX_RESULT_BYTES);
     const maxBodyBytes = validatePositiveIntInRange(copy.max_body_bytes, 'max_body_bytes', 256, SCOPED_MAX_HTTP_BODY_BYTES, SCOPED_MAX_HTTP_BODY_BYTES);
     const runId = validateOptionalSafeIdentifier(copy.run_id, 'run_id');
