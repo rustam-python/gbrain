@@ -148,6 +148,7 @@ jobs:
     name: TLC and guard mutants (${{ matrix.spec }})
     needs: [dynamic-ci]
     if: ${{ !cancelled() && needs.dynamic-ci.outputs.tla != 'false' }}
+    # Undo without a commit: gh variable set LINUX_JOBS_ON_GITHUB --body true (docs/TESTING.md#ci-runner-capacity).
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -219,6 +220,7 @@ jobs:
   tla-nightly:
     name: TLC nightly configs (${{ matrix.spec }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Undo without a commit: gh variable set LINUX_JOBS_ON_GITHUB --body true (docs/TESTING.md#ci-runner-capacity).
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:

@@ -162,6 +162,8 @@ const PARAM_FACTORY: Record<string, Record<string, unknown>> = {
   storage_find: { query: 'WORLDMARK' },
   storage_get: { id: 'dataset-a' },
   storage_list: {},
+  library_list: {},
+  library_cite: { citation_id: 'cit:v1:nonexistent:0000000000000000:newspaper-ocr-v1:doc#raw_bytes=0-1;slice=0000000000000000' },
   search: { query: 'WORLDSWEEP' },
   // 'SWEEP_' is inside every PRIVATE sentinel too: the literal scan must still return only world text.
   search_exact: { phrase: 'SWEEP_' },
@@ -193,6 +195,8 @@ const PARAM_FACTORY: Record<string, Record<string, unknown>> = {
   policy_check: { verb: 'send' },
   log_action: { verb: 'send', summary: 'Sent the sweep note', request_id: '6007a5e0-0000-4000-8000-0000000000a1' },
   policy_reserve: { verb: 'spend', amount: 1, currency: 'USD', summary: 'Sweep hold', request_id: '6007a5e0-0000-4000-8000-0000000000a2' },
+  task_context: { task_id: '00000000-0000-0000-0000-000000000000' },
+  action_propose: { task_id: '00000000-0000-0000-0000-000000000000', op_id: 'sweep-intent-1', intent_kind: 'calendar.event.create', channel: 'calendar', audience: ['a@example.com'], payload: { title: 'sweep' } },
   get_action: { action_id: 'actions/2026/01/01kdz00000aaaaaaaaaaaaaaaa' },
   episode_query: { source_id: 'default', project: 'demo', view: 'timeline' },
   volunteer_context: { window: 'Recent discussion about WORLDSWEEP topics and pages.' },
@@ -287,6 +291,9 @@ const EXPECTED_OUTCOME: Record<string, Outcome> = {
   storage_find: 'ok',
   storage_get: 'error',
   storage_list: 'ok',
+  // GBLIB-289767: no reference libraries attached in this sweep fixture; list returns empty, cite returns opaque not_found.
+  library_list: 'ok',
+  library_cite: 'error',
   // GST-2988: no token in the sweep holds the by-name reveal grant, so the op refuses.
   reveal_secret: 'error',
   search: 'data',
@@ -332,6 +339,8 @@ const EXPECTED_OUTCOME: Record<string, Outcome> = {
   ledger_entries: 'ok',
   log_action: 'ok',
   policy_reserve: 'ok',
+  task_context: 'ok',
+  action_propose: 'error', // continuity_task_not_found: sweep passes a synthetic non-existent task_id
   sources_list: 'ok',
   sources_status: 'ok',
   sources_resolve_path: 'error',

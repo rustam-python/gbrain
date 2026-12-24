@@ -16,6 +16,7 @@ const load_chunks = () => import('./ops/chunks.ts') as Promise<Record<string, un
 const load_claims = () => import('./ops/claims.ts') as Promise<Record<string, unknown>>;
 const load_code_intel = () => import('./ops/code-intel.ts') as Promise<Record<string, unknown>>;
 const load_connectors = () => import('./ops/connectors.ts') as Promise<Record<string, unknown>>;
+const load_continuity = () => import('./ops/continuity.ts') as Promise<Record<string, unknown>>;
 const load_correct = () => import('./ops/correct.ts') as Promise<Record<string, unknown>>;
 const load_embedding_migration = () => import('./ops/embedding-migration.ts') as Promise<Record<string, unknown>>;
 const load_entity_identity = () => import('./ops/entity-identity.ts') as Promise<Record<string, unknown>>;
@@ -34,6 +35,7 @@ const load_jobs = () => import('./ops/jobs.ts') as Promise<Record<string, unknow
 const load_known_names = () => import('./ops/known-names.ts') as Promise<Record<string, unknown>>;
 const load_learned = () => import('./ops/learned.ts') as Promise<Record<string, unknown>>;
 const load_ledger = () => import('./ops/ledger.ts') as Promise<Record<string, unknown>>;
+const load_libraries = () => import('./ops/libraries.ts') as Promise<Record<string, unknown>>;
 const load_links = () => import('./ops/links.ts') as Promise<Record<string, unknown>>;
 const load_loops = () => import('./ops/loops.ts') as Promise<Record<string, unknown>>;
 const load_memory_settings = () => import('./ops/memory-settings.ts') as Promise<Record<string, unknown>>;
@@ -175,6 +177,7 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "reveal_secret": [load_secrets, "secretsOperations"],
   "check_claims": [load_claims, "claimsOperations"],
   "correct": [load_correct, "correctOperations"],
+  "correct_explain": [load_correct, "correctOperations"],
   "policy_check": [load_policy, "policyOperations"],
   "agent_policy": [load_policy, "policyOperations"],
   "policy_snapshot": [load_policy, "policyOperations"],
@@ -285,6 +288,8 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "reload_schema_pack": [load_schema_packs, "schemaPacksOperations"],
   "run_onboard": [load_skillopt, "skilloptOperations"],
   "run_skillopt": [load_skillopt, "skilloptOperations"],
+  "library_list": [load_libraries, "libraryOperations"],
+  "library_cite": [load_libraries, "libraryOperations"],
   "open_loops": [load_loops, "loopsOperations"],
   "loops_close": [load_loops, "loopsOperations"],
   "loops_mute": [load_loops, "loopsOperations"],
@@ -307,4 +312,6 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "onboarding_off": [load_onboarding, "onboardingOperations"],
   "propose_jobs": [load_propose, "proposeOperations"],
   "propose_decide": [load_propose, "proposeOperations"],
+  "task_context": [load_continuity, "continuityOperations"],
+  "action_propose": [load_continuity, "continuityOperations"],
 };

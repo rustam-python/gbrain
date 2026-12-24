@@ -48,8 +48,9 @@ import {
 import { isAbsolute, join } from 'node:path';
 import { execFile, spawn } from '../core/spawn.ts';
 import { gitChildEnv } from '../core/git-env.ts';
-import { ensureGbrainHome, resolveGbrainHome } from '../core/gbrain-home.ts';
+import { ensureGbrainHome, resolveGbrainHome } from '../core/gbrain-home.ts'; import { assertValidGbrainHomeForWrite } from '../core/gbrain-home-guard.ts'; import { readContinuityTurn1BlockForSession } from './continuity-turn1-snapshot.ts';
 import { loadConfig, type GBrainConfig } from '../core/config.ts';
+import { tryLoadConfig } from '../cli/safe-config.ts';
 import {
   IPC_UNAVAILABLE, hookBudgetsForConfig, readIpcSecretForConfig,
   requestTurnContext, requestContextPack, hookResolveSocketForConfig,
@@ -67,15 +68,18 @@ import {
   bankCompactSegment,
   bankWritebackTurn,
   decideCorpusMode,
+  redactCorpusText,
   gcCorpusArtifacts,
   gcCorpusTurnFiles,
+  corpusRetentionDays,
   CORPUS_FAILURE_SUFFIX, CORPUS_PROGRESS_SUFFIX,
   CORPUS_PROGRESS_LOCK_SUFFIX,
   HARVEST_RECEIPT_SUFFIX,
   segmentHash,
   sessionCorpusFileName,
 } from '../core/context/corpus-segments.ts';
-import { openSessionCorpus } from '../core/context/corpus-source.ts';
+import { isOwnMark, keepReplacedText, replaceFile } from '../core/context/corpus-marks.ts';
+import { isOwnCorpusFolder, isOwnFolder, openSessionCorpus } from '../core/context/corpus-source.ts';
 import { hookLaneLabel, resolveSeat, seatReasonHint, writeSeatSidecar } from '../core/context/seat.ts';
 import { hookSpeakerDecision, type AncestorProcess } from '../core/context/session-speaker.ts';
 import { gateWritebackTurn, WRITEBACK_SKIP_REASONS } from '../core/facts/writeback-gate.ts';
@@ -148,8 +152,6 @@ export const WRITEBACK_STOP_DEADLINE_MS = 2000;
 /** Newest-tail read for locating the last user turn — one turn never needs
  * the 2MB user-prompt window, and this lane pays the parse EVERY Stop. */
 export const WRITEBACK_TRANSCRIPT_TAIL_BYTES = 128 * 1024;
-/** Default corpus retention when `dream.synthesize.corpus_retention_days` is unset [G15]. */
-export const CORPUS_RETENTION_DAYS_DEFAULT = 30;
 /**
  * Sweep sidecar suffixes — DUPLICATED from sweep.ts on purpose: hook.ts is
  * engine-free by construction (module header D5), and sweep.ts eagerly imports
@@ -458,11 +460,8 @@ function readProcessStdin(timeoutMs: number): Promise<string> {
  * their own swallow-and-heartbeat paths.
  */
 async function resolveHome(): Promise<string> {
-  try {
-    return ensureGbrainHome();
-  } catch {
-    return resolveGbrainHome();
-  }
+  assertValidGbrainHomeForWrite();
+  try { return ensureGbrainHome(); } catch { return resolveGbrainHome(); }
 }
 
 function ensureDir0700(dir: string): string {
@@ -569,8 +568,8 @@ async function hookSessionStart(io: HookIo): Promise<number> {
       // 4. Visible degradation [B3] + parser-drift status file [G3].
       const failNote = await hookFailureNotice();
       if (failNote) blocks.push({ key: 'health:fail', priority: 10, text: failNote, kind: 'atomic' });
-      const statusNote = await statusFileNotice();
-      if (statusNote) blocks.push({ key: 'health:status', priority: 10, text: statusNote, kind: 'atomic' });
+      const statusNote = await statusFileNotice(); if (statusNote) blocks.push({ key: 'health:status', priority: 10, text: statusNote, kind: 'atomic' });
+      const continuityTurn1 = await readContinuityTurn1BlockForSession(resolveGbrainHome(), () => contextSource(io, tryLoadConfig(), j?.session_id, ws)); if (continuityTurn1) blocks.push({ key: 'continuity:turn1', priority: 15, text: continuityTurn1, kind: 'atomic' });
 
       // 5. Dirty-tree recovery push [G4] — bootstrap workspaces ONLY.
       const dirty = await dirtyTreePush(ws, io);
@@ -649,7 +648,7 @@ async function hookSessionStart(io: HookIo): Promise<number> {
       }
     }
     if (startup) {
-      const settled = await settleFirstSession(loadConfig(), { ...pack6, deadline: res === DEADLINE, emitted, receipt: first?.receipt, sessionId });
+      const settled = await settleFirstSession(tryLoadConfig(), { ...pack6, deadline: res === DEADLINE, emitted, receipt: first?.receipt, sessionId });
       if (!io.disableTelemetry) recordFirstSessionOutcome({ harness: io.harness ?? 'claude-code', sessionId, ...settled });
     }
   } catch (e) {
@@ -699,10 +698,11 @@ export function memoryDigest(memoryPath: string): string | null {
   }
 }
 
+const LIVE_BUFFERS = join('transcripts', 'live');
 async function liveBufferDir(): Promise<string> {
   const home = await resolveHome();
   ensureDir0700(join(home, 'transcripts'));
-  return ensureDir0700(join(home, 'transcripts', 'live'));
+  return ensureDir0700(join(home, LIVE_BUFFERS));
 }
 
 async function pushStatusNote(): Promise<string | null> {
@@ -1015,7 +1015,7 @@ async function stopPushIfDue(ws: string, io: HookIo): Promise<string> {
   try {
     // Written BEFORE the spawn so repeated fail-fast children stay debounced
     // on the healthy path; the [D20] failing-status bypass handles retries.
-    mkdirSync(join(resolveGbrainHome(), 'bootstrap'), { recursive: true, mode: 0o700 });
+    mkdirSync(join(ensureGbrainHome(), 'bootstrap'), { recursive: true, mode: 0o700 });
     const tmp = `${stateP}.tmp-${process.pid}`;
     writeFileSync(tmp, JSON.stringify({ ts: new Date(now).toISOString(), root }) + '\n', { mode: 0o600 });
     renameSync(tmp, stateP);
@@ -1177,7 +1177,7 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
   let turnRule: string | null = null;
 
   let cachedCfg: GBrainConfig | null | undefined;
-  const promptCfg = (): GBrainConfig | null => (cachedCfg !== undefined ? cachedCfg : (cachedCfg = io.configOverride !== undefined ? io.configOverride : loadConfig()));
+  const promptCfg = (): GBrainConfig | null => (cachedCfg !== undefined ? cachedCfg : (cachedCfg = io.configOverride !== undefined ? io.configOverride : tryLoadConfig()));
   const work = (async (): Promise<UserPromptOutcome> => {
     // Push failure wins the single banner slot; the monthly backup notice
     // rides the same rail (systemMessage + additionalContext) when no push
@@ -1321,6 +1321,7 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
   })();
 
   let result: UserPromptOutcome;
+  work.catch(() => {}); // silent-read-ok: prevent unhandled rejection if deadline setup throws before withDeadline attaches
   try {
     const raced = await withDeadline(io.userPromptDeadlineMs ?? hookBudgetsForConfig(promptCfg(), { sessionStartMs: SESSION_START_DEADLINE_MS, userPromptMs: USER_PROMPT_DEADLINE_MS }).userPromptMs, work);
     if (raced === DEADLINE) {
@@ -1422,7 +1423,7 @@ async function hookCompact(io: HookIo): Promise<number> {
       if (!conf.ok) { outcome = 'degraded'; reason = `transcript_${conf.reason}`; return; }
       transcriptPath = conf.path;
       try {
-        const parsed = parseTranscript(conf.path, { maxBytes: USER_PROMPT_TRANSCRIPT_MAX_BYTES });
+        const parsed = parseTranscript(conf.path, { maxBytes: USER_PROMPT_TRANSCRIPT_MAX_BYTES, checkSkippedForLibraries: true });
         allTurns = parsed.turns;
         boundaryTurnIndexes = parsed.boundaryTurnIndexes;
         turns = parsed.turns.slice(-COMPACT_WINDOW_TURNS);
@@ -1529,7 +1530,8 @@ async function hookStop(io: HookIo): Promise<number> {
     j = await readStdinJson(io, 300);
     // #5558: stop no longer buffers assistant text; GC drains any buffers
     // older binaries left behind.
-    gcOldFiles(await liveBufferDir(), STOP_BUFFER_RETENTION_MS);
+    const buffers = await liveBufferDir();
+    if (isOwnFolder(buffers, await resolveHome(), LIVE_BUFFERS)) gcOldFiles(buffers, STOP_BUFFER_RETENTION_MS);
   } catch (e) {
     outcome = 'error';
     reason = errorCode(e);
@@ -1712,14 +1714,6 @@ const contextSource = (io: HookIo, cfg: GBrainConfig | null, rawSessionId: unkno
   return contextSourceId(sid !== 'unknown' ? () => sessionCorpus(io, cfg, sid, cwd) : null, cwd);
 };
 
-function corpusRetentionDays(cfg: GBrainConfig | null): number {
-  // Key is plan-defined [G15] but not yet in the GBrainConfig type (config.ts
-  // is another lane's file) — read tolerantly.
-  const synth = cfg?.dream?.synthesize as Record<string, unknown> | undefined;
-  const v = synth?.corpus_retention_days;
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : CORPUS_RETENTION_DAYS_DEFAULT;
-}
-
 /** #4618: record the session's seat sidecar; returns heartbeat reason codes. Never throws. */
 /** #8016: drop a parser_drift status file this lane (or a pre-#8016 record naming none) wrote; best effort. */
 async function clearDriftStatus(harness: string): Promise<void> {
@@ -1817,7 +1811,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
       // "conversations", and synthesize mints duplicate idea pages.
       segmentMode = 'self_transcript';
     } else {
-      const parsed = spec.parse(conf.path, { collectToolCalls: memorableAllowed });
+      const parsed = spec.parse(conf.path, { collectToolCalls: memorableAllowed, checkSkippedForLibraries: true });
       if (sessionId === 'unknown') {
         // Stdin payload carried no session_id (observed on codex): adopt the
         // transcript's own id so successive such sessions don't collapse onto
@@ -1852,6 +1846,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
         // legitimately hold assistant turns alone.
         if (parsed.genuineUserTurnIndexes.length === 0 && bytesN >= conf.size) degrade('no_user_turns');
         const { root, dir, stamp, source } = await sessionCorpus(io, cfg, sessionId, ws ?? hookSessionCwd());
+        const ownFolder = isOwnCorpusFolder(root, await resolveHome()); // #13401: a folder the user chose holds their files too
         const speaker = hookSpeaker(io, dir, sessionId);
         if (speaker.bank !== true) {
           segmentMode = speaker.reason;
@@ -1882,7 +1877,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
             // the moment the integration is on, the corpus scan runs with the
             // same highEntropy posture as the tool-calls JSON below — the
             // local-only default keeps the cheaper vendor-prefix-only scan.
-            const redacted = scan.redactFindings(text, memorableAllowed ? { highEntropy: true } : {});
+            const redacted = redactCorpusText(scan, corpusTurns, memorableAllowed ? { highEntropy: true } : {});
             text = redacted.text;
             // COUNT only — the findings themselves never land in telemetry [S3#7].
             redactionsN = redacted.redactions.length;
@@ -1902,10 +1897,8 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
           // resumed session's new turns were being permanently skipped when the
           // completion sidecar survived the overwrite).
           const corpusFile = join(dir, sessionCorpusFileName(sessionId, stamp));
-          const tmpCorpus = `${corpusFile}.tmp-${process.pid}`;
           recordCaptureIfOff(cfg, corpusFile, text, source); // #6091, before the rename
-          writeFileSync(tmpCorpus, text, { mode: 0o600 });
-          renameSync(tmpCorpus, corpusFile);
+          replaceFile(corpusFile, text, () => { if (!ownFolder) keepReplacedText(corpusFile, text); });
           await clearDriftStatus(io.harness ?? 'claude-code'); // #8016: a lane that saves turns again is not drifting
           // Additive signal for a local third-party consumer (never gbrain
           // itself): the corpus file above is done, hashed post-redaction so
@@ -1939,18 +1932,18 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
             }
           }
           try {
-            rmSync(corpusFile + CORPUS_INGESTED_SUFFIX, { force: true });
+            if (isOwnMark(corpusFile + CORPUS_INGESTED_SUFFIX)) rmSync(corpusFile + CORPUS_INGESTED_SUFFIX, { force: true });
           } catch {
             /* best effort — sidecar invalidation never fails the hook */
           }
           try {
-            rmSync(corpusFile + CORPUS_CLAIM_SUFFIX, { force: true });
+            if (isOwnMark(corpusFile + CORPUS_CLAIM_SUFFIX)) rmSync(corpusFile + CORPUS_CLAIM_SUFFIX, { force: true });
           } catch {
             /* best effort */
           }
         }
         const retentionMs = corpusRetentionDays(cfg) * 24 * 60 * 60 * 1000;
-        for (const gcDir of [dir, root]) { // the spool and the legacy top level
+        for (const gcDir of ownFolder ? [dir, root] : []) { // the spool and the legacy top level
           gcCorpusTurnFiles(gcDir, retentionMs); // [G15]; un-ingested turns kept longer (E-N1)
           gcCorpusArtifacts(gcDir, retentionMs, [CORPUS_INGESTED_SUFFIX, CORPUS_CLAIM_SUFFIX, CORPUS_PROGRESS_SUFFIX, CORPUS_PROGRESS_LOCK_SUFFIX, HARVEST_RECEIPT_SUFFIX, CORPUS_FAILURE_SUFFIX], [dir, root]); // #6611
         }
@@ -2007,8 +2000,8 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
   // GC this session's stop buffer [G15].
   try {
     const dir = await liveBufferDir();
-    rmSync(join(dir, `${sessionId}.txt`), { force: true });
-  } catch {
+    if (isOwnFolder(dir, await resolveHome(), LIVE_BUFFERS)) rmSync(join(dir, `${sessionId}.txt`), { force: true });
+  } catch { // silent-read-ok: only this session's buffer stays behind
     /* best effort */
   }
 

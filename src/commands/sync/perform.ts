@@ -10,6 +10,7 @@ import {
   currentSourceFilesystemSignal,
   assertSourceFilesystemActive,
 } from '../../core/minions/source-filesystem.ts';
+import { withClaimedFolders } from '../../core/persistence/claimed-sync.ts';
 import { currentJobSignal, currentSubmissionAuthority } from '../../core/minions/submission-authority.ts';
 import { currentCompanyBrainSync, getCompanyBrainProfile } from '../../core/company-brain/profile.ts';
 import { endSyncDispatchRead, syncDispatchRow } from '../../core/sync-dispatch-read.ts';
@@ -55,12 +56,19 @@ async function performSyncWithRecursionFlag(engine: BrainEngine, opts: SyncOpts,
     result = await routeSync(engine, opts);
   }
   const sourceId = opts.sourceId ?? 'default';
-  if (baseSignal?.aborted || result.drain?.stop_reason === 'deadline' || deadlineExceeded()) {
+  if (
+    isPreBookmarkPartialStop(result)
+    || baseSignal?.aborted
+    || opts.yieldSignal?.aborted
+    || result.drain?.stop_reason === 'deadline'
+    || deadlineExceeded()
+  ) {
     return result;
   }
   const tailAbort = opts.deadlineAtMs !== undefined ? new AbortController() : null;
   const tailTimer = tailAbort ? setTimeout(() => tailAbort.abort(new DOMException('deadline', 'AbortError')), Math.max(0, opts.deadlineAtMs! - Date.now())) : null;
-  const tailSignal = tailAbort && baseSignal ? AbortSignal.any([baseSignal, tailAbort.signal]) : tailAbort?.signal ?? baseSignal;
+  const tailParts = [baseSignal, opts.yieldSignal, tailAbort?.signal].filter((s): s is AbortSignal => s !== undefined);
+  const tailSignal = tailParts.length > 1 ? AbortSignal.any(tailParts) : tailParts[0];
   const stopped = () => tailSignal?.aborted === true || deadlineExceeded();
   const runTail = <T>(fn: () => Promise<T>): Promise<T> => {
     const wrapped = () => opts.deadlineAtMs !== undefined || tailSignal
@@ -130,6 +138,12 @@ async function syncStartedAt(engine: BrainEngine, signal?: AbortSignal): Promise
   try { return (await engine.executeRaw<{ at: string }>('SELECT clock_timestamp()::text AS at', undefined, signal ? { signal } : undefined))[0]?.at ?? null; } catch { return null; }
 }
 
+/** #13100: pre-bookmark-verification stops must skip post-sync side effects (syncIdentityDecisions, recordUpstreamObservation). */
+function isPreBookmarkPartialStop(result: SyncResult): boolean {
+  return result.status === 'partial'
+    && (result.reason === 'behind_other_host' || result.reason === 'pull_timeout' || result.reason === 'timeout');
+}
+
 async function routeSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
   assertSyncDispatchActive();
   const inheritedSignal = currentSourceFilesystemSignal();
@@ -138,6 +152,7 @@ async function routeSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResul
   const managed = await resolveSyncPersistenceMode(engine, opts);
   const finish = async (result: SyncResult, refresh = false): Promise<SyncResult> => {
     assertSyncDispatchActive();
+    if (isPreBookmarkPartialStop(result)) return result;
     if (refresh && !opts.dryRun && (result.pagesAffected.length > 0 || result.deleted > 0)) {
       await refreshProjectionStatistics(engine, result.pagesAffected.length + result.deleted);
     }
@@ -185,10 +200,11 @@ async function routeSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResul
     let entered = false;
     let result: SyncResult | undefined;
     try {
-      return finish(await withSourceFilesystemLock(engine, filesystemRoot, async () => {
+      return finish(await withClaimedFolders(engine, opts.sourceId ?? 'default', filesystemRoot, opts.signal, confirm => withSourceFilesystemLock(engine, filesystemRoot, async () => {
+        await confirm();
         entered = true;
         return result = await performSyncWithRecursionFlag(engine, opts, true);
-      }, { signal: opts.signal }));
+      }, { signal: opts.signal })));
     } catch (err) {
       if (err instanceof LockStolenError) throw err;
       const isCallerAbort = err === opts.signal?.reason || (err instanceof Error && err.name === 'AbortError');
@@ -286,8 +302,8 @@ async function performManagedBranch(engine: BrainEngine, outer: SyncOpts): Promi
     // #6349: a delta past the cursor bound syncs in stages; a drain takes the next stage from where the last one landed
     // until it reaches HEAD (each stage freezes its own bounded manifest, and a stop resumes at the stored cursor).
     while (opts.drain && result.staged && result.drain?.outcome === 'synced' && !opts.dryRun && !opts.signal?.aborted) {
-      // #6706: a caller deadline ends the catch-up between stages; the stage that landed is kept and the next run takes the next one.
-      if (deadlinePassed(opts.deadlineAtMs)) { result = { ...result, drain: { ...result.drain, outcome: 'resumable', stop_reason: 'deadline' } }; break; }
+      // #6706: a caller deadline or cooperative yield ends the catch-up between stages; the stage that landed is kept and the next run takes the next one.
+      if (opts.yieldSignal?.aborted || deadlinePassed(opts.deadlineAtMs)) { result = { ...result, drain: { ...result.drain, outcome: 'resumable', stop_reason: 'deadline' } }; break; }
       serr(result.staged.slice
         ? `[sync] sliced catch-up: committed the ${result.staged.slice.phase} slice of ${result.staged.target.slice(0, 12)} through ${result.staged.slice.after ?? '(start)'} (the target exceeds the cursor bound); taking the next slice.`
         : `[sync] staged catch-up: synced to ${result.staged.target.slice(0, 12)}, short of HEAD ${result.staged.head.slice(0, 12)} (the delta exceeds the cursor bound); taking the next stage.`);
@@ -301,7 +317,7 @@ async function performManagedBranch(engine: BrainEngine, outer: SyncOpts): Promi
       if (!next.staged) serr(`[sync] staged catch-up reached HEAD after ${stages} stages.`);
     }
     printInheritedOptions(result);
-    if (opts.dryRun || opts.signal?.aborted || result.drain?.stop_reason === 'deadline' || deadlinePassed(opts.deadlineAtMs)) return result;
+    if (opts.dryRun || opts.signal?.aborted || opts.yieldSignal?.aborted || result.drain?.stop_reason === 'deadline' || deadlinePassed(opts.deadlineAtMs)) return result;
     skips = (await import('../../core/persistence/sync-idle-skips.ts')).idleSkips(sourceId);
     // GBRA-133: the ghost-page scan reads only pages and the source's config, so it runs beside the settles before it; its line still prints after theirs.
     const ghostScan = countSyncGhosts(engine, sourceId);
@@ -336,7 +352,7 @@ async function performManagedBranch(engine: BrainEngine, outer: SyncOpts): Promi
     // GST-2492 (B2): a rule this sync applied moves the held facts it narrows now. It runs once the lease is released only so
     // a follower sync does not wait on the move: the lease is re-entrant and the move's maintenance writes are not sync rows
     // (no claim waits on the lease), so running it inside would not deadlock either.
-    if (outer.signal?.aborted || drained.drain?.stop_reason === 'deadline' || deadlinePassed(outer.deadlineAtMs)) return drained;
+    if (outer.signal?.aborted || outer.yieldSignal?.aborted || drained.drain?.stop_reason === 'deadline' || deadlinePassed(outer.deadlineAtMs)) return drained;
     const moves = await import('../../core/facts/held-fact-move.ts');
     const held = currentDrainLease(sourceId) ? null : await moves.moveRuledSharedHeld(engine, sourceId)
       .catch((error: unknown) => { serr(`[sync] held facts under a new folder rule wait for the next maintenance cycle: ${error instanceof Error ? error.message : String(error)}`); return null; });
@@ -367,10 +383,10 @@ function printInheritedOptions(result: SyncResult): void {
  */
 async function replayImportedRemembers(engine: BrainEngine, sourceId: string): Promise<SyncResult['replayedRemembers'] | null> {
   try {
-    const { loadConfig } = await import('../../core/config.ts');
+    const { tryLoadConfig } = await import('../../cli/safe-config.ts');
     const { replayImportedRemembers: replay } = await import('../../core/repair/failed-writes.ts');
     const logger = { info: () => {}, warn: (m: string) => serr(m), error: (m: string) => serr(m) };
-    const report = await replay({ engine, config: loadConfig() ?? { engine: engine.kind }, logger, remote: false, dryRun: false, sourceId } as OperationContext, sourceId);
+    const report = await replay({ engine, config: tryLoadConfig() ?? { engine: engine.kind }, logger, remote: false, dryRun: false, sourceId } as OperationContext, sourceId);
     if (!report.examined) return null;
     serr(`[sync] replayed ${report.replayed} of ${report.examined} remember(s) refused while their page's file awaited import`
       + `${report.waiting ? `; ${report.waiting} still waiting` : ''}${report.skipped ? `; ${report.skipped} not replayable (gbrain repair failed-writes --source ${sourceId} lists them)` : ''}`

@@ -11,7 +11,7 @@
  */
 import { cliRenderContext, redactForTransport, renderAction, type Action, type RenderContext, type RenderedAction } from '../../core/agent-output.ts';
 import { embeddingEnablement, type ReadinessEntry, type ReadinessState } from '../../core/readiness.ts';
-import { loadConfig } from '../../core/config.ts';
+import { tryLoadConfig } from '../../cli/safe-config.ts';
 import { classifyPgAccessError } from '../../core/pg-access-classify.ts';
 import { brainRoutingArgs } from '../../core/brain-resolver.ts';
 import { repairForCheck } from '../../core/repair/registry.ts';
@@ -82,7 +82,7 @@ export function infoCheck(name: string, message: string, state: ReadinessState, 
  */
 export function keylessEnablementFix(): Action | undefined {
   try {
-    const cfg = loadConfig();
+    const cfg = tryLoadConfig();
     return cfg ? embeddingEnablement(cfg) : undefined;
   } catch {
     return undefined;
@@ -175,10 +175,15 @@ export function fixLine(fix: CheckAgentFields['fix']): string | null {
 
 /**
  * E10: categories whose score is not evidence because their checks never ran.
- * When the `connection` check is present and not ok, no database check ran, so
- * a `brain` score of 100 would read as "healthy" — it is unknown.
+ * When the `connection` check is present and did not reach the database, no
+ * database check ran, so a `brain` score of 100 would read as "healthy" — it is unknown.
  */
 export function unknownScoreCategories(checks: readonly CheckLike[]): Array<'brain'> {
   const conn = checks.find((c) => c.name === 'connection');
-  return conn && conn.status !== 'ok' ? ['brain'] : [];
+  return conn && !reachedDatabase(conn) ? ['brain'] : [];
+}
+
+/** Whether a `connection` check proves the database checks ran: ok, or a warning stamped `details.database_reached` (#13330). */
+export function reachedDatabase(conn: Pick<CheckLike, 'status' | 'details'>): boolean {
+  return conn.status === 'ok' || (conn.status === 'warn' && conn.details?.database_reached === true);
 }

@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { configDir, type GBrainConfig } from '../config.ts';
 import { resolveBrainId } from '../brain-resolver.ts';
 import { getCliOptions } from '../cli-options.ts';
-import { loadMounts, type MountEntry } from '../brain-registry.ts';
+import { loadMounts, mountToEngineConfig, type MountEntry } from '../brain-registry.ts';
 import { inspectLockHolder, type LockHolderInfo } from '../pglite-lock.ts';
+import { inspectPgliteDatabasePath } from '../pglite-path-inspect.ts';
 import { resolveSourceIdEngineFree } from '../source-resolver.ts';
 import { opError, opOwnsSource, OperationError } from '../ops/contract.ts';
 import { readFix, trustedCliRequired } from '../ops/op-fix.ts';
@@ -30,6 +31,12 @@ function noDiscoveryPath(message: string, holder: LockHolderInfo, brainId?: stri
     { fix: readFix('Shows the brain\'s lock holder and persistence state, read-only.', { argv: ['gbrain', 'doctor', ...(brainId ? ['--brain', brainId] : []), '--json'] }) });
 }
 
+/** Whether the running serve's own published policy says enforcement is off. Read without opening the brain, for a serve too old to check a call itself; a missing, stale or unreadable copy says nothing, and neither does the host brain's copy about a mounted brain. */
+async function servedPolicyNotEnforced(): Promise<boolean> {
+  const served = (await import('../policy/served.ts')).readServedFile();
+  return served.state === 'ok' && !served.snapshot.enforcement.unverified && served.snapshot.enforcement.mode !== 'enforced';
+}
+
 /** The brain axis must be resolved before inspecting any host lock/socket. */
 export function persistenceConfigForBrain(
   hostConfig: GBrainConfig | null,
@@ -43,7 +50,8 @@ export function persistenceConfigForBrain(
       'Pass --brain host or the id or alias of an enabled mount (`gbrain mounts list --json` shows them); re-enabling a disabled mount is the user\'s call.',
       { fix: readFix('Lists mounted brains with their ids, aliases and enabled state.', { argv: ['gbrain', 'mounts', 'list', '--json'] }) });
   }
-  return { engine: mount.engine, database_path: mount.database_path, database_url: mount.database_url } as GBrainConfig;
+  const eng = mountToEngineConfig(mount);
+  return { engine: eng.engine, database_path: eng.database_path, database_url: eng.database_url, mounted: true } as GBrainConfig;
 }
 
 /**
@@ -56,7 +64,7 @@ export function residentPersistenceConfig(hostConfig: GBrainConfig | null, cwd =
   const brainId = resolveBrainId(getCliOptions().brain, cwd);
   if (brainId === 'host') return hostConfig;
   const brain = persistenceConfigForBrain(hostConfig, brainId, loadMounts())!;
-  return { ...hostConfig, engine: brain.engine, database_path: brain.database_path, database_url: brain.database_url } as GBrainConfig;
+  return { ...hostConfig, engine: brain.engine, database_path: brain.database_path, database_url: brain.database_url, mounted: true } as GBrainConfig;
 }
 
 /** Reads an existing registration only. Revocation/missing credentials never create a new principal. */
@@ -166,7 +174,7 @@ export function residentOwnerHolds(hostConfig: GBrainConfig | null, brain?: stri
 
 /** The selected brain's PGLite datastore, or null for any other engine or a URL-addressed database. */
 function pgliteDatabasePath(config: GBrainConfig | null): string | null {
-  return config?.engine === 'pglite' && config.database_path && !config.database_url ? config.database_path : null;
+  return config?.engine === 'pglite' && typeof config.database_path === 'string' && !config.database_url && inspectPgliteDatabasePath(config.database_path) === null ? config.database_path.trim() : null;
 }
 
 export async function maybeDelegateLocalOperation(
@@ -188,10 +196,11 @@ export async function maybeDelegateLocalOperation(
     if (PERSISTENCE_IPC_READ_EXTENSIONS.includes(operation) && operation !== 'known_names') return { handled: false };
     throw error;
   }
-  if (!config || pgliteDatabasePath(config) === null) return { handled: false };
-  const holder = inspectLockHolder(config.database_path);
+  const pglitePath = config ? pgliteDatabasePath(config) : null;
+  if (!config || pglitePath === null) return { handled: false };
+  const holder = inspectLockHolder(pglitePath);
   if (!holder.held) return { handled: false };
-  const socketPath = persistenceSocketPathForConfig(config);
+  const socketPath = persistenceSocketPathForConfig({ ...config, database_path: pglitePath });
   if (!socketPath) throw noDiscoveryPath('The selected PGLite owner has no persistence discovery path.', holder, brainId);
 
   // An op that owns `source` (claim or timeline provenance) gets it on the wire, never as routing scope.
@@ -212,7 +221,7 @@ export async function maybeDelegateLocalOperation(
   if (sourceInParams) delete wireParams.source;
   delete wireParams.json;
   let capability: PersistenceIpcCapabilities;
-  try { capability = await residentOwnerCapabilities(socketPath, () => inspectLockHolder(config.database_path), holder, options.startupWaitMs); }
+  try { capability = await residentOwnerCapabilities(socketPath, () => inspectLockHolder(pglitePath), holder, options.startupWaitMs); }
   catch (error) {
     // A holder that is not a serve and answers no owner socket is another
     // command (concurrent CLI call) or an unverifiable pre-kernel legacy lock:
@@ -253,6 +262,10 @@ export async function maybeDelegateLocalOperation(
   const marker = (await import('../interaction.ts')).ownerWriteAgentMarker();
   if (marker && !capability.agent_marker && (await import('../policy/effects.ts')).POLICY_EFFECTS[operation]?.effectOf(wireParams, false)) {
     throw new OperationError('owner_unavailable', `The running persistence owner predates agent policy enforcement, so it cannot check this agent's ${operation} against the owner's policy; nothing ran.`,
+      'Restart gbrain serve on this gbrain release, then retry the same call.');
+  }
+  if (!capability.saved_rules && (operation === 'forget' || operation === 'purge_fact') && !(brainId === 'host' && await servedPolicyNotEnforced())) {
+    throw new OperationError('owner_unavailable', `The running persistence owner predates the owner check for saved rules, so it runs ${operation} only while its published policy says enforcement is off; nothing ran.`,
       'Restart gbrain serve on this gbrain release, then retry the same call.');
   }
   const request = { version: 1 as const, kind: 'operation' as const, brain_id: capability.brain_id,

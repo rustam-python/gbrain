@@ -31,6 +31,7 @@ import {
 import type { SyncResult } from '../sync.ts';
 import { trackedSlugIndex, activeSlugsBySourcePath } from './rename-reconcile.ts';
 import type { TrackedSlugIndex } from './rename-reconcile.ts';
+import { classifyClassicFile } from '../../core/classic-file-holds.ts';
 import { clearLegacyHold, holdRefusedImport, holdRenameDestination, noteScreenedImport, recordLegacyHold, type LegacyHolds } from './holds.ts';
 import { classifyItemFailure } from '../../core/item-failure.ts';
 import { partial, noteTypeWarning, markCompleted } from './sync-run.ts';
@@ -167,7 +168,7 @@ export async function runRenamesPhase(
     const fromSlugByPath = new Map<string, string>();
     if (opts.sourceId) {
       const sid = opts.sourceId;
-      const fromPaths = renamesToDo.map(r => r.from);
+      const fromPaths = renamesToDo.map(r => r.from).filter(from => !outsideSource(from));
       for (let i = 0; i < fromPaths.length; i += DELETE_BATCH_SIZE) {
         if (opts.signal?.aborted) {
           progress.finish();
@@ -202,6 +203,9 @@ export async function runRenamesPhase(
   return undefined;
 }
 
+/** #12406: a from-path outside the source's folder (preflight.ts spells it `../…`) names no page of the source. */
+const outsideSource = (from: string): boolean => from.startsWith('../');
+
 /** One rename: cheap updateSlug, destination re-import, reconcile, sentinel and checkpoint bookkeeping. */
 async function applyRename(
   run: SyncRun,
@@ -234,7 +238,7 @@ async function applyRename(
   // could otherwise return a DIFFERENT source's row sharing this
   // source_path, licensing the wrong (or a foreign) slug for a
   // default-scoped rename.
-  const oldSlug = opts.sourceId
+  const oldSlug = outsideSource(from) ? undefined : opts.sourceId
     ? fromSlugByPath.get(from)
     : await resolveRemovedPathSlug(engine, from, DEFAULT_SOURCE_ID, serr);
   // The new path doesn't yet have a row, so resolve from path only.
@@ -249,9 +253,15 @@ async function applyRename(
     progress.tick(1, newSlug);
     return undefined;
   }
-  // #5988 (E13): a destination the import would refuse is screened before the
-  // old page's slug or origin moves; it is held and the old page stays whole.
-  if (isPathSafe(filePath, gitContextRoot) && await holdRenameDestination(engine, holds, { from, to, filePath, oldSlug, activePack: syncActivePack })) {
+  const classicDest = holds?.active ? classifyClassicFile(syncImportRoot, to, gitContextRoot) : null;
+  // #5988 (E13) / #13029: a destination the import would refuse (content refusal,
+  // sparse skip-worktree, symlink, symlinked ancestor, non-regular, or unreadable)
+  // is screened before the old page's slug or origin moves; it is held with its
+  // pending rename origin and revision guard intact, and the old page stays whole.
+  if (await holdRenameDestination(engine, holds, {
+    from, to, filePath, oldSlug, activePack: syncActivePack,
+    classicDest, isPathSafe: isPathSafe(filePath, gitContextRoot),
+  })) {
     await markCompleted(run, to);
     progress.tick(1, newSlug);
     return undefined;

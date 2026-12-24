@@ -31,8 +31,13 @@ describe('a stalled checkout is bounded and tried again', () => {
         expect({ where, id: typeof first.id, continueOnError: first['continue-on-error'], bounded: (first['timeout-minutes'] ?? 0) > 0 })
           .toEqual({ where, id: 'string', continueOnError: true, bounded: true });
         const retry = steps[i + 1];
-        expect({ where, retry: retry && { if: retry.if, uses: retry.uses, with: retry.with, timeout: retry['timeout-minutes'], continueOnError: retry['continue-on-error'] } })
-          .toEqual({ where, retry: { if: `steps.${first.id}.outcome == 'failure'`, uses: first.uses, with: first.with, timeout: first['timeout-minutes'], continueOnError: undefined } });
+        // A retry may fail quietly only when the next step runs on a successful checkout alone.
+        const guarded = `steps.${first.id}.outcome == 'success' || steps.${retry?.id}.outcome == 'success'`;
+        const continueOnError = retry?.id && steps[i + 2]?.if === guarded ? true : undefined;
+        // Jobs gated by scope/gate steps carry those conditions ahead of the checkout failure check (e.g. harness-check.yml).
+        expect(retry?.if?.includes(`steps.${first.id}.outcome == 'failure'`)).toBe(true);
+        expect({ where, retry: retry && { uses: retry.uses, with: retry.with, timeout: retry['timeout-minutes'], continueOnError: retry['continue-on-error'] } })
+          .toEqual({ where, retry: { uses: first.uses, with: first.with, timeout: first['timeout-minutes'], continueOnError } });
         i++;
       }
     }

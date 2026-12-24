@@ -38,11 +38,13 @@ import type { DegradedStamp } from '../core/degraded-stamp.ts';
 import { clampSearchLimit, MAX_SEARCH_LIMIT } from '../core/engine.ts';
 import { effectiveConfidence } from '../core/facts/decay.ts';
 import { resolveEntitySlug } from '../core/entities/resolve.ts';
-import { loadConfig, isThinClient } from '../core/config.ts';
+import { isThinClient } from '../core/config.ts';
+import { tryLoadConfig } from '../cli/safe-config.ts';
 import { RemoteMcpError } from '../core/remote-mcp-error.ts';
 import { activeRemoteConnectionKey, writeCursor, writePagedCursor, type RecallCursor } from '../core/recall-cursor-state.ts';
 import { resolveSourceId, resolveSourceIdEngineFree, SourceTargetError } from '../core/source-resolver.ts';
 import { usageError } from '../cli/cli-error.ts';
+import { helpFlagRequested } from '../cli/subcommands.ts';
 import { parseSinceParam, SINCE_GRAMMAR } from '../core/facts/since-parse.ts';
 import { formatDateBracket } from '../core/search/chunk-header.ts';
 import {
@@ -83,6 +85,8 @@ export interface ParsedFlags {
   sessionId: string | null;
   grep: string | null;
   today: boolean;
+  /** True when --today synthesized `since`, false when an explicit --since was passed. */
+  todayImplicitSince?: boolean;
   supersessions: boolean;
   includeExpired: boolean;
   asContext: boolean;
@@ -135,11 +139,23 @@ export function parseFlags(args: string[]): ParsedFlags {
     rollup: false,
     watchSeconds: null,
   };
-  let positional = '';
+  const extraPositional = (token: string) => {
+    const flat = token.replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ').replace(/\[(\/?)(AGENT|SHOW USER|gbrain notice)/gi, '($1$2');
+    const safe = flat.length > 60 ? `${flat.slice(0, 59)}…` : flat;
+    return usageError(
+      `Unexpected extra argument '${safe}' for 'gbrain recall' (expected at most 1 positional argument: <entity>).`,
+      'If an entity name or query contains spaces, wrap it in quotes (e.g. gbrain recall "Alice Example"). Run `gbrain recall --help` for usage.',
+      { why: 'Unquoted extra words would be silently ignored and narrow recall to only the first word.' },
+    );
+  };
+  let positional: string | null = null;
   let entityFlag: string | null = null;
   let rawBudget: string | undefined;
+  let endOfOptions = false, postDashPositional = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === '--' && !endOfOptions) { endOfOptions = true; continue; }
+    if (endOfOptions) { if (positional === null) { positional = a; postDashPositional = true; continue; } if (postDashPositional && (a === '--json' || a === '--json=true' || a === '--json=false')) { out.json = a !== '--json=false'; continue; } throw extraPositional(a); }
     if (a === '--since') {
       const raw = args[i + 1];
       const valueGiven = raw !== undefined && !raw.startsWith('--');
@@ -228,7 +244,8 @@ export function parseFlags(args: string[]): ParsedFlags {
       continue;
     }
     if (a.startsWith('--')) continue; // skip unknown flags silently
-    if (!positional) positional = a;
+    if (positional !== null) throw extraPositional(a);
+    positional = a;
   }
   if (entityFlag !== null && positional && positional !== entityFlag) {
     throw usageError(`--entity "${entityFlag.slice(0, 60)}" and the positional "${positional.slice(0, 60)}" name different entities.`,
@@ -242,10 +259,15 @@ export function parseFlags(args: string[]): ParsedFlags {
   out.budgetTokens = (out.budgetPolicy === 'query_first' && out.query?.trim()
     ? Number(rawBudget)
     : parseInt(rawBudget ?? '', 10)) || null;
-  if (out.today && !out.since) {
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    out.since = start;
+  if (out.today) {
+    if (!out.since) {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      out.since = start;
+      out.todayImplicitSince = true;
+    } else {
+      out.todayImplicitSince = false;
+    }
   }
   return out;
 }
@@ -347,7 +369,7 @@ Withdraw a fact with gbrain forget <fact-id>.
 `;
 
 export async function runRecall(engine: BrainEngine, args: string[], opts?: { timeoutMs?: number }): Promise<void> {
-  if (args.includes('--help') || args.includes('-h')) { process.stdout.write(RECALL_HELP); return; }
+  if (helpFlagRequested(args)) { process.stdout.write(RECALL_HELP); return; }
   const flags = parseFlags(args);
   const routing = callerRouting(opts?.timeoutMs);
   if (isOneShotRecall(flags)) {
@@ -360,7 +382,7 @@ export async function runRecall(engine: BrainEngine, args: string[], opts?: { ti
   }
 
   validateAndNormalizeFlags(flags);
-  const cfg = loadConfig();
+  const cfg = tryLoadConfig();
   const thinClient = isThinClient(cfg);
 
   if (flags.watchSeconds !== null && thinClient && flags.watchSeconds < WATCH_THIN_CLIENT_WARN_THRESHOLD) {
@@ -424,7 +446,7 @@ export async function oneShotRecallResult(engine: BrainEngine, flags: ParsedFlag
     throw verbError('invalid_params', 'recall requires a concrete source id matching [a-z0-9-]{1,32}.',
       'Choose a registered source id, or omit the source selector to use your existing scope.', 'source_id');
   }
-  const thinClient = isThinClient(loadConfig());
+  const thinClient = isThinClient(tryLoadConfig());
   const sourceId = resolveSourceIdEngineFree(flags.sourceExplicit ? flags.source : null, routing.cwd, { env: routing.env })
     ?? (thinClient ? undefined : await resolveSourceId(engine, null, routing.cwd, { env: routing.env }));
   return recallVerbResult(engine, flags, sourceId, routing);
@@ -463,7 +485,7 @@ export async function recallVerbForCaller(engine: BrainEngine, args: string[], r
 }
 
 export type RecallVerbResult = {
-  facts: Array<{ fact_id: string; source_id?: string; fact: string; kind: string; entity_slug: string | null; provenance: string; relevance?: number; rank_score?: number; contested?: { fact_id?: string } }>;
+  facts: Array<{ fact_id: string; source_id?: string; fact: string; kind: string; entity_slug: string | null; provenance: string; valid_from?: string | null; relevance?: number; rank_score?: number; contested?: { fact_id?: string } }>;
   facts_order?: 'relevance' | 'newest';
   facts_groups?: Array<{ source_id: string; entity_slug: string | null; fact_ids: string[] }>;
   entity_unspecified?: { candidates: Array<{ source_id: string; entity_slug: string }>; suggestion: string };
@@ -483,6 +505,20 @@ export type RecallVerbResult = {
  * prints facts + search results with the budget footer. `--json` prints the
  * raw envelope.
  */
+function recallTodayDate(flags: ParsedFlags, resolvedSince: Date | null): Date | null {
+  if (!flags.today || flags.sinceLastRun || flags.supersessions || !resolvedSince || flags.todayImplicitSince === false) return null;
+  const day = new Date(Date.UTC(resolvedSince.getFullYear(), resolvedSince.getMonth(), resolvedSince.getDate()));
+  return day < resolvedSince ? day : null;
+}
+
+function keepTodayRow(row: { valid_from?: Date | string | null; created_at?: Date | string | null }, todayDate: Date, resolvedSince: Date): boolean {
+  const vf = row.valid_from == null ? null : (row.valid_from instanceof Date ? row.valid_from.getTime() : Date.parse(row.valid_from));
+  if (vf !== null && Number.isFinite(vf) && vf === todayDate.getTime()) return true;
+  const ca = row.created_at == null ? NaN : (row.created_at instanceof Date ? row.created_at.getTime() : Date.parse(row.created_at));
+  const ts = vf !== null && Number.isFinite(vf) ? vf : ca;
+  return Number.isFinite(ts) && ts >= resolvedSince.getTime();
+}
+
 async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceId?: string, routing: RecallRouting = callerRouting()): Promise<RecallVerbResult> {
   const { operationsByName } = await import('../core/operations.ts');
   const { degradedStampFor } = await import('../core/degraded-stamp.ts');
@@ -490,7 +526,7 @@ async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceI
   // GBRA-200: the stamp reads the op's retrieval stages and degraded notices.
   let retrieval: Record<string, unknown> | null = null;
   const notices: Notice[] = [];
-  const cfg = loadConfig() || { engine: 'pglite' as const };
+  const cfg = tryLoadConfig() || { engine: 'pglite' as const };
   const thinClient = isThinClient(cfg);
   if (thinClient && flags.sourceExplicit) {
     const selector = flags.source ?? '';
@@ -529,16 +565,18 @@ async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceI
     ...(localFederated ? { localFederatedSourceIds: localFederated } : {}),
   };
   const oneShot = flags.budgetPolicy !== null || flags.question !== null;
+  const verbTodayDate = recallTodayDate(flags, flags.since);
+  const verbReadSince = verbTodayDate ?? flags.since;
   const params = {
     ...(flags.entity ? { entity: flags.entity } : {}),
     ...(flags.question !== null ? { question: flags.question } : {}),
     ...(flags.query ? { query: flags.query } : {}),
     ...(flags.budgetTokens ? { budget_tokens: flags.budgetTokens } : {}),
-    ...(flags.since ? { since: flags.since.toISOString() } : {}),
-    ...(flags.since && (flags.today || flags.sinceLastRun) ? { include_undated: true } : {}),
+    ...(verbReadSince ? { since: verbReadSince.toISOString() } : {}),
+    ...(verbReadSince && (flags.today || flags.sinceLastRun) ? { include_undated: true } : {}),
     ...(flags.grep ? { grep: flags.grep } : {}),
     include_expired: flags.includeExpired,
-    limit: flags.limit,
+    limit: verbTodayDate ? Math.max(flags.limit, MAX_SEARCH_LIMIT) : flags.limit,
     ...(oneShot || thinClient ? {
       ...(flags.budgetPolicy !== null ? { budget_policy: flags.budgetPolicy } : {}),
       ...(pinnedByCaller && effectiveSourceId !== undefined ? { source_id: effectiveSourceId } : {}),
@@ -547,7 +585,24 @@ async function recallVerbResult(engine: BrainEngine, flags: ParsedFlags, sourceI
       ...(flags.pending ? { include_pending: true } : {}),
     } : {}),
   };
-  const stamped = (result: RecallVerbResult, stamp: RecallVerbResult['degraded'] | null): RecallVerbResult => (stamp ? { ...result, degraded: stamp } : result);
+  const stamped = (result: RecallVerbResult, stamp: RecallVerbResult['degraded'] | null): RecallVerbResult => {
+    let out = result;
+    if (verbTodayDate && flags.since && Array.isArray(result.facts)) {
+      const filtered = result.facts.filter(f => keepTodayRow(f as { valid_from?: string | null; created_at?: string | null }, verbTodayDate, flags.since!)).slice(0, flags.limit);
+      const ids = new Set(filtered.map(f => f.fact_id));
+      const factsGroups = result.facts_groups
+        ? result.facts_groups.map(g => ({ ...g, fact_ids: g.fact_ids.filter(id => ids.has(id)) })).filter(g => g.fact_ids.length)
+        : undefined;
+      out = {
+        ...result,
+        facts: filtered,
+        ...(Array.isArray(result.results) ? { results: result.results.slice(0, flags.limit) } : {}),
+        ...(factsGroups ? { facts_groups: factsGroups } : {}),
+        ...(typeof (result as Record<string, unknown>).total === 'number' ? { total: filtered.length } : {}),
+      };
+    }
+    return stamp ? { ...out, degraded: stamp } : out;
+  };
   if (process.env.GBRAIN_ENFORCED_MEMBER !== undefined) { // GST-2476 G2: read as the enforced member's stdio server would answer
     const { enforcedRead } = await import('../cli/enforced-member.ts');
     const result = await enforcedRead(engine, 'recall', 'recall', params, {
@@ -604,7 +659,7 @@ export async function renderRecallVerbResult(flags: ParsedFlags, result: RecallV
   if (result.facts.length) {
     lines.push(result.facts_order === 'relevance' ? 'Facts (ranked by relevance to the question):' : 'Facts:');
     const factLine = (f: RecallVerbResult['facts'][number], indent: string) =>
-      `${indent}#${f.fact_id} [${f.kind}]${f.source_id ? ` [${f.source_id}]` : ''}${f.entity_slug ? ` (${f.entity_slug})` : ''} ${f.fact} — ${f.provenance}${typeof f.relevance === 'number' ? ` (relevance ${f.relevance.toFixed(2)})` : ''}${f.contested?.fact_id ? ` (contested by #${f.contested.fact_id})` : ''}`;
+      `${indent}#${f.fact_id} [${f.kind}]${f.valid_from ? ` [${f.valid_from.slice(0, 10)}]` : ''}${f.source_id ? ` [${f.source_id}]` : ''}${f.entity_slug ? ` (${f.entity_slug})` : ''} ${f.fact} — ${f.provenance}${typeof f.relevance === 'number' ? ` (relevance ${f.relevance.toFixed(2)})` : ''}${f.contested?.fact_id ? ` (contested by #${f.contested.fact_id})` : ''}`;
     const byId = new Map(result.facts.map(f => [f.fact_id, f]));
     if (result.facts_groups?.length) {
       for (const g of result.facts_groups) {
@@ -667,7 +722,7 @@ async function keylessQuestionFallback(engine: BrainEngine, flags: ParsedFlags, 
   const question = flags.entity?.trim() ?? '';
   if (!/\s/.test(question) || !entityTextFallbackApplies(flags, 0) || flags.since || flags.sinceLastRun || flags.today || flags.asContext || flags.rollup) return false;
   const { factRecallIsKeywordOnly } = await import('../core/facts/keyword-only.ts');
-  if (!await factRecallIsKeywordOnly(engine, loadConfig())) {
+  if (!await factRecallIsKeywordOnly(engine, tryLoadConfig())) {
     process.stderr.write(`[recall] no entity or fact text matched '${question}'. To rank facts against it as a question: gbrain recall --question ${JSON.stringify(question)}\n`);
     return false;
   }
@@ -766,6 +821,9 @@ async function runRecallOnce(
     ? (cursorOverride !== undefined ? cursorOverride : readFederatedRecallCursor(sourceId, cursorSources, cursorVariant)) ?? wallClockCursor(defaultCursorStart())
     : null;
   const resolvedSince: Date | null = cursor ? cursor.since : flags.since;
+  const todayDate = cursor ? null : recallTodayDate(flags, resolvedSince);
+  const readSince = todayDate ?? resolvedSince;
+  const todayFilter = todayDate && resolvedSince ? (rs: FactRow[]) => rs.filter(r => keepTodayRow(r, todayDate, resolvedSince)) : undefined;
   // #6945: only the local cursor read can page (oldest first, by keyset);
   // thin-client and --supersessions keep the newest-N window.
   const pageable = cursor !== null && !thinClient && !enforced && !flags.supersessions;
@@ -775,21 +833,21 @@ async function runRecallOnce(
   const ambiguous: { candidates: EntityCandidate[] | null } = { candidates: null };
 
   if (thinClient || enforced) {
-    const cfg = loadConfig();
+    const cfg = tryLoadConfig();
     const { callRemoteTool, unpackToolResult } = await import('../core/mcp-client.ts');
     const { enforcedRead } = await import('../cli/enforced-member.ts');
     const fetchRecall = <T>(params: Record<string, unknown>): Promise<T> => askWithoutUndatedOnRefusal(params, async p => (enforced
       ? await enforcedRead(engine, 'recall', 'recall', p, { sourceId }) as T
       : unpackToolResult<T>(await callRemoteTool(cfg!, 'recall', p, { timeoutMs: 30_000 }))));
     const params: Record<string, unknown> = {
-      limit: flags.limit,
+      limit: todayFilter ? Math.max(flags.limit, MAX_SEARCH_LIMIT) : flags.limit,
       include_expired: flags.includeExpired,
     };
     if (flags.supersessions) params.supersessions = true;
     if (flags.entity) params.entity = flags.entity;
     if (flags.sessionId) params.session_id = flags.sessionId;
-    if (resolvedSince) params.since = resolvedSince.toISOString();
-    if (resolvedSince && (flags.today || flags.sinceLastRun)) params.include_undated = true;
+    if (readSince) params.since = readSince.toISOString();
+    if (readSince && (flags.today || flags.sinceLastRun)) params.include_undated = true;
     if (flags.grep) params.grep = flags.grep;
     if (flags.pending) params.include_pending = true;
     // #5535: send source_id whenever the selector was explicit — including
@@ -804,6 +862,7 @@ async function runRecallOnce(
       pending_consolidation_count?: number;
     }>(params);
     rows = unpacked.facts.map(remoteFactToRow);
+    if (todayFilter) rows = todayFilter(rows);
     pendingCount = unpacked.pending_consolidation_count;
 
     // #4720: thin-client mirror of the local entity→text fallback (see
@@ -818,12 +877,14 @@ async function runRecallOnce(
         total: number;
         pending_consolidation_count?: number;
       }>(fbParams);
-      if (fb.facts.length > 0) {
-        noteEntityTextFallback(flags.entity!, fb.facts.length);
-        rows = fb.facts.map(remoteFactToRow);
+      const fbRows = todayFilter ? todayFilter(fb.facts.map(remoteFactToRow)) : fb.facts.map(remoteFactToRow);
+      if (fbRows.length > 0) {
+        noteEntityTextFallback(flags.entity!, fbRows.length);
+        rows = fbRows;
         pendingCount = fb.pending_consolidation_count ?? pendingCount;
       }
     }
+    if (todayFilter) rows = rows.slice(0, flags.limit);
   } else {
     const localHelpers: RecallLocalHelpers = {
       entityFactSlugs,
@@ -835,12 +896,13 @@ async function runRecallOnce(
       noteEntitySplit,
       rankByTopic,
       onAmbiguousEntity: (candidates) => { ambiguous.candidates = candidates; },
+      ...(todayFilter ? { rowFilter: todayFilter } : {}),
     };
     rows = pageable
       // A page marks ended slot values without dropping them, so the keyset cursor still advances past every row read.
       ? await withSlotEnds(engine, flags, sourceIds, await fetchCursorPageFederated(engine, flags, sourceIds, cursor!, localHelpers), false)
-      : await fetchRowsLocal(engine, flags, sourceIds, resolvedSince, localHelpers);
-    if (rows.length === 0 && !ambiguous.candidates && !pageable) rows = await entitySplitLocalFederated(engine, flags, sourceIds, resolvedSince, (srcs, splitFlags) => fetchRowsLocal(engine, splitFlags, srcs, resolvedSince, localHelpers), localHelpers);
+      : await fetchRowsLocal(engine, flags, sourceIds, readSince, localHelpers);
+    if (rows.length === 0 && !ambiguous.candidates && !pageable) rows = await entitySplitLocalFederated(engine, flags, sourceIds, readSince, (srcs, splitFlags) => fetchRowsLocal(engine, splitFlags, srcs, readSince, localHelpers), localHelpers);
     if (rows.length === 0 && !ambiguous.candidates && cursorVariant === 'briefing' && await keylessQuestionFallback(engine, flags, sourceId)) return wallClockCursor(tStart);
     if (cursorVariant === 'briefing') { const t = await import('../core/search/telemetry.ts'); t.recordLookupTelemetry(engine, t.RECALL_TELEMETRY_MODE); }
     if (flags.pending) {
@@ -971,7 +1033,7 @@ async function withSlotEnds(engine: BrainEngine, flags: ParsedFlags, sourceIds: 
 /** The local read with slot ends; an active-only read takes the op's MAX_SEARCH_LIMIT window so ended rows never shorten --limit. Supersessions keep their stored rows. */
 async function fetchRowsLocal(engine: BrainEngine, flags: ParsedFlags, sourceIds: string[], resolvedSince: Date | null, helpers: RecallLocalHelpers): Promise<FactRow[]> {
   if (flags.supersessions) return listRowsLocalFederated(engine, flags, sourceIds, resolvedSince, helpers);
-  const read = flags.includeExpired ? flags : { ...flags, limit: Math.max(flags.limit, MAX_SEARCH_LIMIT) };
+  const read = flags.includeExpired && !helpers.rowFilter ? flags : { ...flags, limit: Math.max(flags.limit, MAX_SEARCH_LIMIT) };
   return (await withSlotEnds(engine, flags, sourceIds, await listRowsLocalFederated(engine, read, sourceIds, resolvedSince, helpers), !flags.includeExpired)).slice(0, flags.limit);
 }
 
@@ -1220,7 +1282,7 @@ export async function runForget(engine: BrainEngine | (() => Promise<BrainEngine
   // thin-client install would call the local fence helper against the empty
   // local PGLite and report "No fact" while the real fact lives on the
   // remote brain.
-  const cfg = loadConfig();
+  const cfg = tryLoadConfig();
   if (isThinClient(cfg)) {
     const { callRemoteTool, unpackToolResult } = await import('../core/mcp-client.ts');
     try {
@@ -1335,7 +1397,8 @@ function renderHumanList(rows: FactRow[]): string {
     const tag = r.entity_slug ? `[${r.entity_slug}] ` : '';
     const conf = effectiveConfidence(r).toFixed(2);
     const expired = r.expired_at ? ' (expired)' : '';
-    parts.push(`${icon} id=${r.id} ${src}${tag}${r.fact} (${r.kind}, conf ${conf})${expired}`);
+    const dated = r.valid_from ? r.valid_from.toISOString().slice(0, 10) : `saved ${r.created_at.toISOString().slice(0, 10)}`;
+    parts.push(`${icon} id=${r.id} ${src}${tag}${r.fact} (${r.kind}, ${dated}, conf ${conf})${expired}`);
   }
   return parts.join('\n') + '\n';
 }

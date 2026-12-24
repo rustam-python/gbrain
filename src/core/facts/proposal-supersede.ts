@@ -19,7 +19,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
-import { formatFenceDate, parseFactsFence, type ParsedFact } from '../facts-fence.ts';
+import { formatFenceDate, parseFactsFenceFor, type ParsedFact } from '../facts-fence.ts';
+import { FenceRewriteRefusal, fenceRewriteWarnings } from '../fence-shared.ts';
+import { refuseUnparsedRewrite } from '../fence-repair/refusal.ts';
 import { serializePageToMarkdown } from '../markdown.ts';
 import { assertInlineBody, bodyUnread } from '../page-body/page-shape.ts';
 import { contentHash } from '../utils.ts';
@@ -30,13 +32,17 @@ import { opError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { getProposal, transitionProposal, type ProposalRow } from '../ai/decide/proposals-store.ts';
 import { isConversationDerivedFactSource } from '../ai/decide/conflict.ts';
-import { strikeFenceRow, supersededFact } from './forget.ts';
+import { endFactRow, rowHoldsFact } from './fence-in-place.ts';
+import { supersededFact } from './forget.ts';
 import { supersededValidUntil } from './supersede-interval.ts';
 import { maintenanceTransaction } from '../persistence/attribution.ts';
 import { wholeBodySnapshot } from '../persistence/segmented-apply.ts';
 import { withTrustKeep } from '../persistence/context.ts';
 import type { PreparedMutation } from '../persistence/coordinator.ts';
 import type { WriteRequest } from '../persistence/model.ts';
+import type { WriteReceipt } from '../persistence/types.ts';
+import { cliRenderContext } from '../agent-output.ts';
+import { pollCommand } from '../persistence/write-wait.ts';
 import { noteBelief } from '../belief/ledger.ts';
 import { beliefStreamSlugs, lockedBeliefBatch } from '../belief/writers.ts';
 import { fileBodyMatchesStored, fileDatabaseDriftToken, mirrorFileBody, readStoredBody, type StoredBody } from './file-body-guard.ts';
@@ -67,8 +73,11 @@ export type ProposalAction = 'accept' | 'undo';
 export interface ProposalActionResult {
   id: number;
   action: ProposalAction | 'reject';
-  status: 'accepted' | 'rejected' | 'stale' | 'undone' | 'refused' | 'not_found';
+  status: 'accepted' | 'pending' | 'rejected' | 'stale' | 'undone' | 'refused' | 'not_found';
   reason?: string;
+  fix?: string;
+  request_id?: string;
+  write_request?: WriteReceipt;
 }
 
 /**
@@ -153,21 +162,29 @@ const acceptedUntil = (oldF: PairFact, newF: PairFact, now?: Date): Date =>
 /** The old fact's fence row struck as superseded (with `#N` when the new fact lives on the same page), ending where the rule says. */
 export function planAcceptFence(body: string, oldF: PairFact, newF: PairFact, today: string): { body: string; before: ParsedFact; after: ParsedFact } | null {
   if (!isFenceBackedFact(oldF)) return null;
-  const before = parseFactsFence(body).facts.find((f) => f.rowNum === oldF.row_num);
+  const parseOpts = oldF.source_markdown_slug ? { slug: oldF.source_markdown_slug } : undefined;
+  const parsed = parseFactsFenceFor(body, parseOpts);
+  const warnings = fenceRewriteWarnings(parsed);
+  if (parsed.warnings.length > 0) throw new FenceRewriteRefusal('facts', warnings);
+  const before = parsed.facts.find((f) => f.rowNum === oldF.row_num);
   if (!before) return null;
+  if (warnings.length > 0) throw new FenceRewriteRefusal('facts', warnings);
+  // A row that has since taken the old fact's number is another fact: only the database ends the old one then.
+  if (!rowHoldsFact(before, { fact: oldF.fact, source: oldF.source ?? null, entity_slug: oldF.entity_slug }, oldF.source_markdown_slug)) return null;
   const newRow = newF.source_markdown_slug === oldF.source_markdown_slug && newF.row_num !== null ? newF.row_num : null;
   const until = acceptedUntil(oldF, newF, new Date(today));
-  const struck = strikeFenceRow(body, oldF.row_num, (f) => supersededFact(f, today, newRow, until && formatFenceDate(until)));
-  if (struck === null) return null;
-  const after = parseFactsFence(struck).facts.find((f) => f.rowNum === oldF.row_num);
-  return after ? { body: struck, before, after } : null;
+  const struck = endFactRow(body, oldF.row_num, (f) => supersededFact(f, today, newRow, until && formatFenceDate(until)),
+    parseOpts);
+  const after = struck === null ? undefined : parseFactsFenceFor(struck, parseOpts).facts.find((f) => f.rowNum === oldF.row_num);
+  if (struck === null || !after) throw new FenceRewriteRefusal('facts', warnings);
+  return { body: struck, before, after };
 }
 
 /** The accepted fence row restored; `changed` when the row is no longer the one accept wrote. */
 export function planUndoFence(body: string, fence: FenceState, after: FenceState): { body: string } | 'changed' {
-  const current = parseFactsFence(body).facts.find((f) => f.rowNum === fence.row_num);
-  if (!sameRow(current, after.row)) return 'changed';
-  const restored = strikeFenceRow(body, fence.row_num, () => fence.row);
+  const parsed = parseFactsFenceFor(body, { slug: fence.slug });
+  if (fenceRewriteWarnings(parsed).length > 0 || !sameRow(parsed.facts.find((f) => f.rowNum === fence.row_num), after.row)) return 'changed';
+  const restored = endFactRow(body, fence.row_num, () => fence.row, { slug: fence.slug });
   return restored === null ? 'changed' : { body: restored };
 }
 
@@ -238,7 +255,7 @@ function publishFile(filePath: string, body: string, expected: string, slug: str
   const tmp = `${filePath}.tmp`;
   assertSourceFilesystemActive();
   writeFileSync(tmp, body, 'utf-8');
-  if (parseFactsFence(readFileSync(tmp, 'utf-8')).warnings.length > 0) {
+  if (parseFactsFenceFor(readFileSync(tmp, 'utf-8'), { slug }).warnings.length > 0) {
     rmSync(tmp, { force: true });
     throw new ProposalConflictError('the rewritten facts fence failed validation');
   }
@@ -305,7 +322,15 @@ async function acceptUnmanaged(engine: BrainEngine, proposal: PairProposal, stor
       return { id: fresh.id, action: 'accept', status: 'refused', reason: proposalDrift(slug!, fresh.source_id, 'before') };
     }
     const body = fileBody ?? stored?.compiled_truth ?? null;
-    const plan = slug && body !== null ? planAcceptFence(body, oldF!, newF!, formatFenceDate(new Date())) : null;
+    let plan: ReturnType<typeof planAcceptFence> = null;
+    try {
+      plan = slug && body !== null ? planAcceptFence(body, oldF!, newF!, formatFenceDate(new Date())) : null;
+    } catch (err) {
+      if (err instanceof FenceRewriteRefusal) {
+        return { id: fresh.id, action: 'accept', status: 'refused', reason: `${slug}: facts fence holds content that re-rendering would drop; edit the fence by hand before accepting this proposal` };
+      }
+      throw err;
+    }
     const fence = (row: ParsedFact, revision: string | null): FenceState => ({ slug: slug!, row_num: oldF!.row_num!, row, page_revision: revision, file: fileBody !== null });
     const before: SupersedeState = { old: factFields(oldF!), new: factFields(newF!), fence: plan ? fence(plan.before, snapshot?.revision ?? null) : null };
     let published = false;
@@ -428,7 +453,9 @@ export async function prepareProposalMutation(engine: BrainEngine, row: WriteReq
       await store.transition(tx, id, 'pending', 'stale');
       return { id, action, status: 'stale', reason: stale };
     } };
-    const plan = oldF!.source_markdown_slug === row.slug && snapshot ? planAcceptFence(snapshot.page.compiled_truth, oldF!, newF!, formatFenceDate(new Date())) : null;
+    const plan = oldF!.source_markdown_slug === row.slug && snapshot
+      ? refuseUnparsedRewrite(snapshot.page, row.slug, row.source_id, () => planAcceptFence(snapshot.page.compiled_truth, oldF!, newF!, formatFenceDate(new Date())))
+      : null;
     const page = plan ? await pageFor(plan.body) : undefined;
     const fence = (r: ParsedFact, revision: string | null): FenceState => ({ slug: row.slug, row_num: oldF!.row_num!, row: r, page_revision: revision, file: page?.file !== undefined });
     const before: SupersedeState = { old: factFields(oldF!), new: factFields(newF!), fence: plan ? fence(plan.before, observedRevision) : null };
@@ -464,7 +491,20 @@ async function preparePage(engine: BrainEngine, row: WriteRequest, config: GBrai
   return preparePageMutation(engine, row, config);
 }
 
-async function submitManaged(engine: BrainEngine, proposal: PairProposal, action: ProposalAction, config: GBrainConfig, store: PairProposalStore): Promise<ProposalActionResult> {
+export function pendingProposalActionResult(id: number, action: ProposalAction, receipt: WriteReceipt, fix?: { argv?: readonly string[] }): ProposalActionResult {
+  const poll = pollCommand(receipt.request_id, fix, cliRenderContext().routing);
+  return {
+    id,
+    action,
+    status: 'pending',
+    reason: 'write_pending',
+    request_id: receipt.request_id,
+    write_request: receipt,
+    fix: `The proposal ${action} write is accepted and still committing (request ${receipt.request_id}). Check with ${poll}.`,
+  };
+}
+
+async function submitManaged(engine: BrainEngine, proposal: PairProposal, action: ProposalAction, config: GBrainConfig, store: PairProposalStore, opts?: { writeWaitMs?: number }): Promise<ProposalActionResult> {
   const { initializeLocalPersistence, requestPrincipalForContext } = await import('../persistence/page-mutations.ts');
   const { submissionAuthority } = await import('../persistence/authority.ts');
   const { admitWrite } = await import('../persistence/journal.ts');
@@ -488,12 +528,13 @@ async function submitManaged(engine: BrainEngine, proposal: PairProposal, action
   const writeThrough = !/^(false|0|off|no)$/i.test(await engine.getConfig('sync.write_through') ?? 'true');
   const binding = snapshot && writeThrough ? await getWorktreeBinding(engine, sourceId) : null;
   if (!writeThrough) authority.databaseOnlyReason = 'disabled_by_config';
+  const writeWaitMs = opts?.writeWaitMs ?? 30_000;
   const intent = { proposal_id: proposal.id, action, ...(store === DECIDE_PROPOSAL_STORE ? {} : { store: store.name }) };
   const row = await admitWrite(engine, {
     principal, operation: DECIDE_PROPOSAL_OPERATION, sourceId, sourceIncarnation: source.incarnation, slug, pageId: snapshot?.page.id ?? null,
     requestId: randomUUID(), callerIntent: intent, intent, authority, worktreeId: binding?.worktree_id ?? null, topologyGeneration: binding?.topology_generation ?? null,
   });
-  const finished = await waitForWrite(engine, row, config, 30_000);
+  const finished = await waitForWrite(engine, row, config, writeWaitMs);
   writeResponse(finished);
   const out = finished.outcome as unknown as ProposalActionResult;
   return { id: out.id, action: out.action, status: out.status, ...(out.reason ? { reason: out.reason } : {}) };
@@ -506,12 +547,12 @@ async function managed(engine: BrainEngine): Promise<boolean> {
 
 /** Accept or undo one proposal through the brain's supersede write path. */
 export async function applyProposalAction(engine: BrainEngine, id: number, action: ProposalAction, config?: GBrainConfig,
-  store: PairProposalStore = DECIDE_PROPOSAL_STORE): Promise<ProposalActionResult> {
+  store: PairProposalStore = DECIDE_PROPOSAL_STORE, opts?: { writeWaitMs?: number }): Promise<ProposalActionResult> {
   const proposal = await store.get(engine, id);
   if (!proposal) return { id, action, status: 'not_found' };
   const want = action === 'accept' ? 'pending' : 'accepted';
   if (proposal.status !== want) return { id, action, status: 'refused', reason: proposal.status };
-  if (await managed(engine)) return submitManaged(engine, proposal, action, config ?? ({ engine: engine.kind } as GBrainConfig), store);
+  if (await managed(engine)) return submitManaged(engine, proposal, action, config ?? ({ engine: engine.kind } as GBrainConfig), store, opts);
   return action === 'accept' ? acceptUnmanaged(engine, proposal, store) : undoUnmanaged(engine, proposal, store);
 }
 

@@ -28,6 +28,8 @@ import { brainServes, brainShared } from '../core/access/serves.ts';
 import { ownerMemberId } from '../core/access/owner.ts';
 import { isOwnerOnlySourceConfig } from '../core/access/owner-only.ts';
 import { isConnectorSourceKind } from '../core/persistence/connector-identity.ts';
+import { skillsSettingsLostOnRestore } from '../core/backup/restored-sources.ts';
+import { SOURCE_CONFIG_OBJECT_SQL } from '../core/source-config-sql.ts';
 import { writeThroughConfigured } from '../core/persistence/switches.ts';
 import { NOT_PAGE_EMBEDDING_LEASE } from '../core/page-embedding-lease.ts';
 import { gitChildEnv } from '../core/git-env.ts';
@@ -45,6 +47,7 @@ import { publicationEnabled, setSharedSkillPolicy } from '../core/shared-skills/
 import type { SharedSkillPolicy } from '../core/shared-skills/model.ts';
 import { resolverHome } from '../core/skills/resolver/paths.ts';
 import { PERSONAL_SKILLS_SOURCE_DEFAULT, SKILL_SOURCE_ID_RE } from '../core/skills/sync-bundle.ts';
+import { redactedErrorMessage } from '../core/audit/redact-connection-info.ts';
 
 export interface SkillBrainCallResult<T = Record<string, unknown>> {
   result: T;
@@ -96,6 +99,9 @@ async function openDirectEngine(config: GBrainConfig): Promise<BrainEngine> {
   const engine = await createEngine(engineConfig);
   await connectWithRetry(engine, engineConfig, { noRetry: process.env.GBRAIN_NO_RETRY_CONNECT === '1' });
   try {
+    const { getDbUrlSource } = await import('../core/config.ts');
+    const { assertNotForeignDatabase } = await import('../core/foreign-database-guard.ts');
+    await assertNotForeignDatabase(engine, { source: getDbUrlSource() });
     if (await hasPendingMigrations(engine)) await engine.initSchema({ ifNeeded: true });
   } catch (e) {
     await engine.disconnect().catch(() => {});
@@ -219,7 +225,7 @@ export async function fetchKnownNamesFromBrain(
     return {
       ok: false,
       code: err instanceof OperationError ? err.code : 'no_brain',
-      message: err instanceof Error ? err.message : String(err),
+      message: redactedErrorMessage(err),
     };
   }
   try {
@@ -253,7 +259,7 @@ export async function fetchKnownNamesFromBrain(
     return {
       ok: false,
       code: err instanceof OperationError ? err.code : 'known_names_unavailable',
-      message: err instanceof Error ? err.message : String(err),
+      message: redactedErrorMessage(err),
     };
   } finally {
     await client.close();
@@ -477,7 +483,8 @@ export async function provisionSkillSource(
   if (existing?.archived) {
     throw opError('source_changed', `Source "${sourceId}" is archived.`, 'Pick another source id or unarchive it before enabling skills there.');
   }
-  const existingOwnerOnly = existing ? isOwnerOnlySourceConfig(existing.config) : false;
+  const lost = existing ? await skillsSettingsLostOnRestore(engine, sourceId, existing.config) : null;
+  const existingOwnerOnly = existing ? isOwnerOnlySourceConfig(existing.config) || lost?.owner_only === true : false;
   if (!opts.ownerOnly && existingOwnerOnly) {
     throw opError(
       'invalid_params',
@@ -541,6 +548,8 @@ export async function provisionSkillSource(
         `UPDATE sources SET config = COALESCE(config, '{}'::jsonb) || '{"kind":"personal_skills","owner_only":true}'::jsonb WHERE id=$1 AND incarnation=$2::uuid`,
         [sourceId, existing.incarnation],
       );
+    } else if (lost?.kind === configObj.kind) {
+      await engine.updateSourceConfig(sourceId, { ...lost });
     }
     incarnation = existing.incarnation;
     root = ensureSafeRootDir(plannedRoot);
@@ -554,7 +563,7 @@ export async function provisionSkillSource(
         });
       } else {
         await engine.executeRaw(
-          'UPDATE sources SET local_path=$1 WHERE id=$2 AND incarnation=$3::uuid AND local_path IS NULL',
+          `UPDATE sources SET local_path=$1, config=${SOURCE_CONFIG_OBJECT_SQL} - ARRAY['managed_clone', 'url_clone']::text[] WHERE id=$2 AND incarnation=$3::uuid AND local_path IS NULL`,
           [root, sourceId, incarnation],
         );
       }
