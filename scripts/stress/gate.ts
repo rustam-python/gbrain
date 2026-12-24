@@ -50,7 +50,7 @@ export const GATE_HEAVY_ARM_FLOORS: Record<string, number> = {
 /** Cap per-shard iterations for slow PR stress files so stale master weights cannot push one shard past stress.yml's 35m cap. */
 export const GATE_MAX_CHUNK_ITERATIONS = 3;
 export const GATE_SPLIT_MIN_FILE_MS = 3 * 60_000;
-/** GitHub refuses a job matrix over 256 entries; past it the gate re-plans at the old 25-minute budget. */
+/** GitHub refuses a job matrix over 256 entries; past it the gate re-plans at the 25-minute budget with the chunk cap kept. */
 export const GATE_MAX_SHARDS = 256;
 export const GATE_FALLBACK_SHARD_BUDGET_MS = 25 * 60_000;
 export const RACE_SHARD_BUDGET_MS = 36 * 60_000;
@@ -150,7 +150,10 @@ export function planGate(root: string, input: GatePlanInput, weights = loadWeigh
     if (split.length <= GATE_MAX_SHARDS) shards = split;
   } else {
     budgetMs = GATE_FALLBACK_SHARD_BUDGET_MS;
-    shards = planShards(stress, DEFAULT_ITERATIONS, GATE_FALLBACK_SHARD_BUDGET_MS);
+    shards = planShards(stress, DEFAULT_ITERATIONS, GATE_FALLBACK_SHARD_BUDGET_MS, 1, {
+      maxIterationsPerChunk: GATE_MAX_CHUNK_ITERATIONS,
+      minSplitFileMs: GATE_SPLIT_MIN_FILE_MS,
+    });
   }
   if (shards.length > GATE_MAX_SHARDS) return { error: `the plan needs ${shards.length} shards of up to ${GATE_FALLBACK_SHARD_BUDGET_MS / 60_000} minutes, past GitHub's ${GATE_MAX_SHARDS}-job matrix limit. Next: split the PR so each part plans ${GATE_MAX_SHARDS} shards or fewer; this head's stress check stays red until then`,
     why: `GitHub refuses a matrix over ${GATE_MAX_SHARDS} jobs, and stressing only part of the changed files would let the rest land untested` };

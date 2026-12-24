@@ -85,7 +85,8 @@ describe('gate plan', () => {
     const { root, base } = repo({ 'test/a.test.ts': "test('a', () => {});\n" });
     const files = Array.from({ length: 257 }, (_, i) => `test/n${i}.test.ts`);
     const head = commit(root, Object.fromEntries(files.map(f => [f, "test('n', () => {});\n"])));
-    const unit = new Map(files.map(f => [f, 100_000] as [string, number]));
+    // 300s/iteration still needs >256 shards at 25 minutes even with the 3-iteration chunk cap (~50 min work per file).
+    const unit = new Map(files.map(f => [f, 300_000] as [string, number]));
     const result = planGate(root, { event: 'pull_request', baseSha: base, headSha: head }, { ...weights(), unit });
     const { error, why } = result as { error: string; why?: string };
     expect(error).toContain("GitHub's 256-job matrix limit");

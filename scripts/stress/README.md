@@ -120,9 +120,11 @@ shards.
   file planned at 41 s an iteration ran 145 s and took its shard past the
   35-minute job timeout (Test run 44139096116).
   GitHub refuses a job matrix over 256 entries, so if the split 12-minute plan
-  passes 256 shards the planner first drops the 3-iteration cap at the
-  12-minute budget, then re-plans at the old 25-minute budget if still past
-  256, and fails the plan job with a named error if even that exceeds 256;
+  passes 256 shards the planner re-plans at the 25-minute fallback budget
+  keeping the 3-iteration cap on files estimated at 3+ minutes (smaller chunks
+  pack tighter than indivisible 10-iteration chunks and keep per-shard work
+  bounded when weight caches miss), and fails the plan job with a named error
+  if even that exceeds 256;
   `max-parallel: 12` keeps a large PR from starving other jobs. Shard jobs
   record results and exit 0 on test failures; the result job decides, so a
   planned iteration without a receipt fails the check as incomplete.
