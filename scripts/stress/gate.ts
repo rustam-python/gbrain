@@ -44,6 +44,8 @@ export const GATE_HEAVY_ARM_FLOORS: Record<string, number> = {
   'test/concurrent-facts-consistency.test.ts': 270_000,
   'test/purge-derived-facts-resurrection-12022.test.ts': 270_000,
   'test/household-replace-blank-selector.test.ts': 270_000,
+  // Upstream v0.60.885.0 new arm file: 145 executed tests, measured 368-377 s/iteration on CI (PR #105 shard 37 timed out at 10 iterations).
+  'test/facts-table-note.test.ts': 380_000,
 };
 /** Cap per-shard iterations for slow PR stress files so stale master weights cannot push one shard past stress.yml's 35m cap. */
 export const GATE_MAX_CHUNK_ITERATIONS = 3;
