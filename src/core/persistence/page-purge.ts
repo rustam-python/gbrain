@@ -46,6 +46,7 @@ import { faultPoint } from './fault-points.ts';
 import { writeOriginDeletedMarker } from './sync-markers.ts';
 import { withTrustKeep } from './context.ts';
 import { clearRebuildableCache } from './rebuildable-cache.ts';
+import { lockedPhantomTombstoneHasResidue, PHANTOM_RESIDUE_HELD_CODE, preservePhantomTombstoneMarkersForCanonicalSlugs, repointLegacyPhantomDerivationInputs } from '../engine-sql/phantom-residue.ts';
 import { carryingNeedles, findRequestsCarrying, findRequestsForSlugs, JOURNAL_SWEEP_MATCH_CAP, recheckRequestsCarrying, redactRequestIntents, sweepRequestsCarrying, sweepRequestsForGroups,
   type IntentRedactionTarget, type JournalRecheck, type JournalSweep } from './intent-redaction.ts';
 import { dropPurgedFenceRows } from '../facts/purge-overlay.ts';
@@ -153,7 +154,8 @@ async function sweepForPurge(engine: BrainEngine, row: WriteRequest, claims: str
   const groups = [{ key: row.id, claims }], memberForms = new Map<string, Set<string>>();
   enterClaimStep(clock, 'purge_batch', undefined, 'db');
   const queued = forms.length ? await engine.executeRaw<{ id: string; slug: string }>(`SELECT id::text AS id,slug FROM persistence_requests
-    WHERE state='queued' AND source_id=$1 AND sequence>$2::bigint AND operation='delete_page' AND intent->>'purge'='true' ORDER BY sequence LIMIT $3`,
+    WHERE state='queued' AND source_id=$1 AND sequence>$2::bigint AND operation='delete_page' AND intent->>'purge'='true'
+      AND COALESCE(intent->>'retention','false')<>'true' ORDER BY sequence LIMIT $3`,
   [row.source_id, String(row.sequence), PURGE_SWEEP_BATCH_MEMBERS - 1]) : [];
   let budget = forms.length;
   for (const member of queued) {
@@ -190,6 +192,8 @@ export interface PreparedPagePurge {
   needles: string[]; sweep: JournalSweep; slugIndex: RequestIndexState['state'];
   /** Retention removal of an expired tombstone (`gbrain pages purge-deleted`): no content tombstone, no ledger redaction, `page.expired`. */
   retention: boolean;
+  /** #13009: page id to lock FOR UPDATE and re-verify before an automatic retention purge of an unprefixed phantom tombstone. */
+  automaticPhantomPageId?: number;
   /** GST-2201: a sync-made tombstone purged database-only beside its committed file: the file's return imports it, so no deletion marker. */
   keepOrigin?: boolean;
   /**
@@ -238,8 +242,17 @@ export async function preparePagePurge(engine: BrainEngine, row: WriteRequest, s
   const derivedClaims = await readDerivedPurgeClaims(engine, row.source_id, purgeInputs, new Set([snapshot.page.slug]));
   const needles = [...new Set([...directNeedles, ...derivedClaims.claims])];
   const [slugIndex] = await readRequestIndexStates(engine, [PERSISTENCE_REQUEST_SLUG_INTENT_INDEX]);
-  const sweep = await sweepForPurge(engine, row, needles, clock);
   const retention = row.intent?.retention === true;
+  const automaticPhantomPageId = retention && row.intent?.automatic_retention === true && snapshot.page.deleted_at != null && !row.slug.includes('/') ? Number(snapshot.page.id) : undefined;
+  // #12835: retention expiry (`retention: true`, host-only 72h soft-delete cleanup) is not a privacy erasure:
+  // it already skips content/fact/take tombstones, belief-ledger redaction, and derived page_versions redaction,
+  // and unmanaged retention expiry calls slug-indexed `redactExpiredPageJournal` only. Skip the unindexed
+  // O(persistence_requests) cross-page claim-substring sweep on `retention: true` while keeping slug-indexed
+  // redaction of the page's own requests in `sweepPurgedPage`. Explicit `--purge` and owed purges keep the
+  // full cross-page journal sweep intact.
+  const sweep: JournalSweep = retention
+    ? { targets: [], pendingAtScan: [], ceiling: null, scanned: 0, complete: true, watermark: null, batch: 1 }
+    : await sweepForPurge(engine, row, needles, clock);
   const ledger = await sourceHasBeliefEvents(engine, row.source_id);
   const derivedLocated = !retention ? await derivedStreamRows(engine, derivedWalk.rows) : [];
   const ledgerBySource = new Map<string, boolean>([[row.source_id, ledger]]);
@@ -261,7 +274,7 @@ export async function preparePagePurge(engine: BrainEngine, row: WriteRequest, s
   crossDerivedKeys.sort((a, b) => a.sourceId.localeCompare(b.sourceId) || a.slug.localeCompare(b.slug));
   const linked = ledger ? await linkStreamSlugs(engine, row.source_id, snapshot.page.id) : [];
   const derivedSlugs = [...new Set([...derived, ...linked])].filter(s => s !== snapshot.page.slug).sort();
-  return { needles, sweep, slugIndex: slugIndex?.state ?? 'missing', retention, derivedSlugs, ...(crossDerivedKeys.length ? { crossDerivedKeys } : {}), ...(derivedClaims.truncated ? { derivedNeedlesTruncated: true } : {}) };
+  return { needles, sweep, slugIndex: slugIndex?.state ?? 'missing', retention, ...(automaticPhantomPageId !== undefined ? { automaticPhantomPageId } : {}), derivedSlugs, ...(crossDerivedKeys.length ? { crossDerivedKeys } : {}), ...(derivedClaims.truncated ? { derivedNeedlesTruncated: true } : {}) };
 }
 
 /** The in-transaction journal lookups a statement timeout ends as `purge_lookup_timeout` (also the purge's fault-point seams). */
@@ -463,6 +476,7 @@ export async function sweepPurgedPage(tx: BrainEngine, input: PurgedPageSweep): 
   const cleared = await clearRebuildableCache(tx, 'query_cache');
   if (cleared === null) missingCaches.push('query_cache');
   removed.query_cache = cleared ?? 0;
+  await preservePhantomTombstoneMarkersForCanonicalSlugs(tx, sourceId, [slug], { ifPresent: !!input.present });
   removed.facts = await count(`DELETE FROM facts WHERE source_id=$1 AND ${PAGE_FACTS} RETURNING 1`, [sourceId, slug]);
   Object.assign(removed, await scrubPurgedSlugStores(tx, sourceId, [slug], { ifPresent: !!input.present, pageIds: [pageId] }));
   for (const [k, v] of Object.entries(derivedSecondary.removed)) {
@@ -544,6 +558,7 @@ export async function purgePageInTransaction(tx: BrainEngine, row: WriteRequest,
   const reasons = await pageChangeReasons(tx, sourceId, slug, page.id);
   const segmentClaims = await readSegmentClaims(tx, sourceId, slug, page.id);
   const factIds = factRows.map(f => Number(f.id)), takeIds = takeRows.map(t => Number(t.id));
+  if (page.deleted_at != null && !slug.includes('/')) await repointLegacyPhantomDerivationInputs(tx, Number(page.id));
   const refInputs = await readReferencedPageDerivationInputs(tx, sourceId, slug, page.id);
   if (refInputs.truncated) {
     throw opError('withdrawal_capacity', 'This page has too many derivation-referenced facts, takes, or timeline entries to walk in one pass.',
@@ -619,7 +634,9 @@ export async function purgePageInTransaction(tx: BrainEngine, row: WriteRequest,
     derivedTombstonedHashes: derivedScrub.tombstonedHashes,
     derivedNeedlesTruncated,
     // #6511 [R2]: the preparation sweep's targets, plus the tail past its ceiling and the rows pending at scan time, re-tested here.
+    // #12835: retention expiry redacts the page's own slug-indexed requests (matching unmanaged redactExpiredPageJournal) without a cross-page claim scan.
     census: async () => {
+      if (retention) return { targets: [], complete: true };
       recheck = await lookup('tail_recheck', () => recheckRequestsCarrying(tx, sourceId, needles, prepared.sweep,
         { exclude: row.id, beforePending: () => faultPoint('purge:pending_recheck', { requestId: row.request_id, sourceId, operation: row.operation }) }));
       const lateTargets: IntentRedactionTarget[] = [];
@@ -700,6 +717,8 @@ export async function finishPagePurge(ctx: Pick<OperationContext, 'engine' | 'co
     try {
       const { createStorage, settingsStorage } = await import('../storage.ts');
       const embedded = isEmbeddedEngine(ctx.engine);
+      const mountRefusal = embedded ? null : (await import('../brain-storage.ts')).mountStorageRefusal('purge');
+      if (mountRefusal) throw mountRefusal;
       const storage = embedded ? await settingsStorage(ctx.engine)
         : await createStorage((ctx.config as { storage?: unknown } | undefined)?.storage as never);
       if (!storage) throw new Error('This engine was opened with no settings.storage.');
@@ -828,8 +847,18 @@ export async function deletePageWithSegments(tx: BrainEngine, sourceId: string, 
 export function deletePagePurgeHooks(engine: BrainEngine, row: WriteRequest, preparedPurge: PreparedPagePurge | null | undefined) {
   if (!preparedPurge) return {};
   return {
-    ...(preparedPurge.derivedSlugs.length && row.worktree_id ? {
-      validate: (tx: BrainEngine) => assertDerivedPurgeGitConsumers(tx, row.worktree_id),
+    ...((preparedPurge.derivedSlugs.length && row.worktree_id) || preparedPurge.automaticPhantomPageId !== undefined ? {
+      validate: async (tx: BrainEngine) => {
+        if (preparedPurge.derivedSlugs.length && row.worktree_id) await assertDerivedPurgeGitConsumers(tx, row.worktree_id);
+        if (preparedPurge.automaticPhantomPageId !== undefined && await lockedPhantomTombstoneHasResidue(tx, preparedPurge.automaticPhantomPageId, row.source_id)) {
+          throw Object.assign(
+            opError('revision_conflict', 'This phantom-redirect tombstone holds unmoved data, so the automatic retention purge left it alone.',
+              `Phantom-redirect tombstone ${row.slug} in source ${row.source_id} still holds unmoved data.`,
+              { fix: readFix(`Inspect ${row.slug} in source ${row.source_id} (read-only).`, { argv: ['gbrain', 'pages', 'purge-deleted', '--dry-run', '--json'] }) }),
+            { detail: PHANTOM_RESIDUE_HELD_CODE },
+          );
+        }
+      },
     } : {}),
     ...(preparedPurge.derivedSlugs.length ? {
       afterEffects: (tx: BrainEngine) =>

@@ -1,0 +1,1 @@
+**Sync merge: upstream master 0.60.885.0-line (6885bc4a807e) merged into the fork; fork identity (GitHub-hosted ubuntu-latest runners, no Vorflux, slug/NFC guards, raised caps, stress-gate floors) preserved.**

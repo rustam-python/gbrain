@@ -24,6 +24,7 @@
  *     historical backfill is never extracted unless opted in
  */
 
+import { rethrowIfAborted } from '../abort-check.ts';
 import type { BrainEngine } from '../engine.ts';
 import { managedFactWritePreflight } from '../facts/managed-fact-write.ts';
 import { closeOpenLoop, loadSuppressions, upsertOpenLoop, type LoopType, type OpenLoopUpsert } from '../loops/loops-store.ts';
@@ -36,6 +37,9 @@ import { maintenanceTransaction } from '../persistence/attribution.ts';
 import { deriveTrust } from '../trust/taint.ts';
 import { applyGateDecision, derivedGateConfig, derivedGateInput } from '../trust/derived-gate.ts';
 import { decideFactWrite } from '../write-gate-store.ts';
+import { stripProtectedFencesForLlmExtraction } from '../facts/durable-coverage.ts';
+import { protectedRegions } from '../fence-scan.ts';
+import { PROTECTED_PAIRS } from '../remote-body.ts';
 import { transientDatabaseFailure, transientInterruption } from '../persistence/transient-retry.ts';
 
 export const LOOPS_EXTRACT_JOB = 'loops_extract';
@@ -542,7 +546,10 @@ async function commitThreadLoopRevision(
 export async function runLoopsExtract(
   engine: BrainEngine,
   payload: LoopsExtractPayload,
+  opts?: { signal?: AbortSignal },
 ): Promise<LoopsExtractResult> {
+  const signal = opts?.signal;
+  rethrowIfAborted(signal, 'loops_extract aborted');
   const empty: LoopsExtractResult = { status: 'skipped', commitments: 0, decisions: 0, loop_ids: [] };
   if (!(await isLoopsExtractionEnabled(engine))) {
     return { ...empty, reason: 'extraction_disabled' };
@@ -620,8 +627,9 @@ export async function runLoopsExtract(
   // fulfil an older promise or add a fresh one. Keeping the oldest 12k silently
   // hid the latest reply on long threads. Bound the same payload size, but keep
   // the tail so the newest evidence is always visible to the judge.
-  const fullBody = page.compiled_truth ?? '';
-  const bodyTruncated = fullBody.length > 12_000;
+  // Its facts and takes fences stay out (trust/hidden-inputs.ts): others can list the loops of a page they can read.
+  const fullBody = stripProtectedFencesForLlmExtraction(page.compiled_truth ?? '');
+  const bodyTruncated = fullBody.length > 12_000 || protectedRegions(page.compiled_truth ?? '', PROTECTED_PAIRS).truncatedAt !== -1;
   const incompleteThread = bodyTruncated || isIncompleteGmailThreadPage(fm, fullBody);
   const snapshotRevision = page.knowledge_revision ?? null;
   const priorLoops = await loadThreadLlmLoops(engine, payload.sourceId, threadId);
@@ -629,6 +637,7 @@ export async function runLoopsExtract(
   let content = rawContent;
   for (const p of INJECTION_PATTERNS) content = content.replace(p.rx, p.replacement);
 
+  rethrowIfAborted(signal, 'loops_extract aborted');
   let text: string;
   try {
     const call = (maxTokens: number) =>
@@ -641,9 +650,14 @@ export async function runLoopsExtract(
           },
         ],
         maxTokens,
+        ...(signal ? { abortSignal: signal } : {}),
       });
     let res = await call(LOOPS_EXTRACT_MAX_TOKENS);
-    if (res.stopReason === 'length') res = await call(LOOPS_EXTRACT_RETRY_MAX_TOKENS);
+    rethrowIfAborted(signal, 'loops_extract aborted');
+    if (res.stopReason === 'length') {
+      res = await call(LOOPS_EXTRACT_RETRY_MAX_TOKENS);
+      rethrowIfAborted(signal, 'loops_extract aborted');
+    }
     if (res.stopReason === 'refusal' || res.stopReason === 'content_filter') {
       return { ...empty, reason: 'refused' };
     }
@@ -662,8 +676,10 @@ export async function runLoopsExtract(
     }
     text = res.text;
   } catch (err) {
+    rethrowIfAborted(signal, 'loops_extract aborted');
     throw err instanceof Error ? err : new Error(String(err));
   }
+  rethrowIfAborted(signal, 'loops_extract aborted');
 
   const extraction = parseLoopsJson(text);
   if (extraction === null) {
@@ -707,6 +723,7 @@ export async function runLoopsExtract(
   const pendingLinks: PendingLoopLink[] = [];
 
   for (const c of extraction.commitments) {
+    rethrowIfAborted(signal, 'loops_extract aborted');
     const loopType: LoopType =
       c.direction === 'owed_by_me' ? 'commitment_owed_by_me' : 'commitment_owed_to_me';
     const counterpartyRef = c.counterparty_name || c.counterparty_email || null;
@@ -790,6 +807,7 @@ export async function runLoopsExtract(
   // Projection 2 — commit all loop upserts and superseded-loop retirements in
   // one revision-locked transaction (FOR SHARE on pages.knowledge_revision +
   // FOR UPDATE on thread open_loops).
+  rethrowIfAborted(signal, 'loops_extract aborted');
   const { staleRevision, loopIds } = await commitThreadLoopRevision(engine, {
     sourceId: payload.sourceId,
     slug: payload.slug,
@@ -803,6 +821,7 @@ export async function runLoopsExtract(
   if (staleRevision) return { ...empty, reason: 'stale_revision' };
 
   // Projection 3 — typed edge thread-page → person-page (#5504).
+  rethrowIfAborted(signal, 'loops_extract aborted');
   await writePendingLoopLinks(engine, payload.sourceId, payload.slug, pendingLinks);
 
   return {

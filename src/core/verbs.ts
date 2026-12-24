@@ -26,6 +26,7 @@
  */
 
 import { recordFunnelEvent, recordRememberOutcome } from './funnel.ts';
+import { appliesRemoteReadPolicy } from './search/private-visibility.ts';
 import type { Operation } from './operations.ts';
 import { WRITE_RECEIPT_SCHEMA, WRITE_REQUEST_PARAM, AGENT_CONTENT_PARAMS, CONTENT_ORIGIN_PARAM } from './persistence/params.ts';
 import { WRITE_ERROR_CODES } from './persistence/types.ts';
@@ -121,6 +122,7 @@ const remember: Operation = {
     claim_unit: { type: 'string', description: 'Typed claim unit, e.g. USD.', fullSurfaceOnly: true },
     claim_period: { type: 'string', description: 'Typed claim period, e.g. monthly.', fullSurfaceOnly: true },
     facet: { type: 'string', description: 'Profile facet (diet, allergy, size.shoe, brand, style, constraint, schedule, household, instruction, other); no entity: your own profile.', fullSurfaceOnly: true },
+    promote_from_library: { type: 'boolean', description: 'Explicit opt-in to save a quoted reference-library excerpt into personal memory (requires provenance).', fullSurfaceOnly: true },
   },
   mutating: true,
   scope: 'write',
@@ -133,6 +135,20 @@ const remember: Operation = {
       return runRememberBatch(ctx, p, remember.handler, (code, message, suggestion) => verbError(code as never, message, suggestion));
     }
     p = await (await import('./profile/remember.ts')).profileRemember(ctx, p);
+    const { checkLibraryFactPromotion, withoutQuoteMarker } = await import('./libraries/taint.ts');
+    if (typeof p.fact === 'string') {
+      const promoCheck = checkLibraryFactPromotion(p.fact, {
+        explicitPromotion: p.promote_from_library === true,
+        provenance: typeof p.provenance === 'string' ? p.provenance : undefined,
+      });
+      if (promoCheck.blocked) {
+        throw verbError('library_promotion_forbidden', promoCheck.reason!, 'Keep library findings as citations, or pass promote_from_library: true with provenance when the user explicitly asks to save an excerpt.');
+      }
+      if (promoCheck.slugs.length > 0) {
+        // The user asked for it, so from here on it is their own fact: with the marker of a fresh excerpt, every conversation that finds it would lose its replies.
+        p = { ...p, fact: withoutQuoteMarker(p.fact as string, promoCheck.slugs), provenance: withoutQuoteMarker(p.provenance as string, promoCheck.slugs) };
+      }
+    }
     const { unquoteFactText } = await import('./search/transcript-quote.ts');
     // #8377: a fact an agent copied out of a quoted read (recall, context_pack, hot memory) is stored without the fence.
     const fact = typeof p.fact === 'string' ? (ctx.remote === false ? p.fact : unquoteFactText(p.fact)).trim() : '';
@@ -232,7 +248,8 @@ const remember: Operation = {
       );
     }
     if (ctx.dryRun) {
-      parseTtlParam(p.ttl); // Dry runs still validate without admitting intent.
+      const { assertTtlAfterValidFrom } = await import('./facts/ttl-parse.ts');
+      assertTtlAfterValidFrom(parseTtlParam(p.ttl), p.valid_from, verbError); // Dry runs still validate without admitting intent.
       return {
         dry_run: true,
         action: 'remember',
@@ -297,7 +314,7 @@ const entity: Operation = {
           `Pass either name: "Alice Example" for one full card, or names: ["Alice Example", "WGCO"] (up to ${ENTITY_NAMES_MAX}) for compact rows.`);
       }
       const t0 = Date.now();
-      const { degraded, ...out } = await lookupEntityNames(ctx.engine, walk.home, names, { remote: ctx.remote !== false, sources: walk.sources, pinnedSource: typeof p.source_id === 'string' && p.source_id.trim() !== '', surfaceCeiling: ctx.surfaceCeiling, variants: p.variants !== false,
+      const { degraded, ...out } = await lookupEntityNames(ctx.engine, walk.home, names, { remote: appliesRemoteReadPolicy(ctx.remote), sources: walk.sources, pinnedSource: typeof p.source_id === 'string' && p.source_id.trim() !== '', surfaceCeiling: ctx.surfaceCeiling, variants: p.variants !== false,
         emitNotice: n => ctx.emitNotice?.(n) });
       // A failed lookup read is marked degraded (the shape search uses), never left as a clean found:false row.
       if (degraded?.length) ctx.emitResponseMeta?.('retrieval', { degraded });
@@ -317,8 +334,8 @@ const entity: Operation = {
     const t0 = Date.now();
     const { buildEntityCard } = await import('./verbs/entity-card.ts');
     const result = await buildEntityCard(ctx.engine, walk.home, name, {
-      remote: ctx.remote !== false, includeReferences: true, surfaceCeiling: ctx.surfaceCeiling, sources: walk.sources, variants: p.variants !== false,
-      omitQuarantined: ctx.remote !== false, // #5575: like get_page, a remote reader never gets a quarantined page's card
+      remote: appliesRemoteReadPolicy(ctx.remote), includeReferences: true, surfaceCeiling: ctx.surfaceCeiling, sources: walk.sources, variants: p.variants !== false,
+      omitQuarantined: appliesRemoteReadPolicy(ctx.remote), // #5575: like get_page, a remote reader never gets a quarantined page's card
       emitNotice: n => ctx.emitNotice?.(n),
     });
     // A failed lookup read rides _meta.retrieval.degraded: the call is marked `[gbrain degraded: entity_lookup_failed]`
@@ -404,7 +421,7 @@ const synthesize: Operation = {
       ...(scope.sourceId !== undefined ? { sourceId: scope.sourceId } : {}),
       ...(scope.sourceIds !== undefined ? { allowedSources: scope.sourceIds } : {}),
       // Fail-closed: only a context that explicitly says local gets local.
-      remote: ctx.remote !== false,
+      remote: appliesRemoteReadPolicy(ctx.remote),
       // #3734: activate takes' vector retrieval arm for the synthesize verb.
       embedQuestion: (q) => embedQueryWithPrefix(ctx.engine, q),
     });

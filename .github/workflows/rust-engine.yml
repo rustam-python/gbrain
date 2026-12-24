@@ -228,6 +228,8 @@ jobs:
   # pull request every output is the full set. On a pull request whose file list cannot be read
   # (the API stops at 3000 files, or the call fails), everything runs.
   scope:
+    # Every other job waits for this one, and rust-engine-tree ends the run. GitHub's shared runners held each of
+    # them for minutes when several full runs overlapped, so trusted runs use GitHub-hosted.
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -255,7 +257,7 @@ jobs:
             scripts/ci-manifest-diff.sh
           sparse-checkout-cone-mode: false
       - name: Check out again after a stalled first attempt
-        if: (github.event_name == 'pull_request' || github.event_name == 'push') && steps.checkout.outcome == 'failure'
+        if: steps.checkout.outcome == 'failure'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         timeout-minutes: 3
         with:
@@ -284,7 +286,7 @@ jobs:
           checkout_tree=""
           wf_blob_sha=""
           dedup_eligible=false
-          self_mod_paths='^(\.github/workflows/(rust-engine|test|e2e|rust-addon-required|rust-master-preserved-base)\.yml$|scripts/(ci-dispatch-dedup|ci-reuse|ci-manifest|ci-executed-counts)\.ts$|scripts/ci-rust-|scripts/(ci-full-suite-tree|ci-manifest-diff|pregate-remote-gate)\.sh$|scripts/lib/gh-issue\.ts$|\.gstack/pregate\.json$)'
+          self_mod_paths='^(\.github/workflows/(rust-engine|test|e2e|rust-addon-required|fix-wave-gate)\.yml$|scripts/(ci-dispatch-dedup|ci-reuse|ci-manifest|ci-executed-counts)\.ts$|scripts/ci-rust-|scripts/(ci-full-suite-tree|ci-manifest-diff|pregate-remote-gate)\.sh$|scripts/lib/gh-issue\.ts$|\.gstack/pregate\.json$)'
           # What the checks job reads: rust/ (including rust/Cargo.{toml,lock} and rust/**/Cargo.{toml,lock},
           # excluding unrelated directories such as rust-next/), this workflow, the two files outside rust/
           # that cargo tests read (gbrain-store/tests/keys_registry.rs and src/seed/format_tests.rs),
@@ -452,6 +454,7 @@ jobs:
       && needs.scope.outputs.dedup_eligible == 'true'
       && (vars.GBRAIN_PR_RUST_DEDUP_MODE || 'shadow') != 'off'
       && vars.GBRAIN_DISPATCH_DEDUP != '0' }}
+    # Same runner image as checks, whose image version it compares.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -554,7 +557,7 @@ jobs:
     # A scope or reuse-join job that failed or timed out leaves the output empty, so the job runs.
     if: ${{ !cancelled() && needs.scope.outputs.checks != 'false' && (github.event_name != 'pull_request' || needs.reuse-join.outputs.reused_linux != 'true') }}
     runs-on: ubuntu-latest
-    # A cold cargo test takes about 21 minutes on these runners, after about 4 minutes of cache restore.
+    # On GitHub's 4-core runner this took 23 minutes (median of 63 passed runs, December 19 to 22).
     timeout-minutes: 45
     outputs:
       runner_image_version: ${{ steps.runner_image.outputs.version }}
@@ -689,6 +692,7 @@ jobs:
     needs: [scope, reuse-join]
     if: ${{ !cancelled() && github.event_name != 'schedule' && needs.scope.outputs.run != 'false' && (github.event_name != 'pull_request' || needs.reuse-join.outputs.reused_linux != 'true') }}
     # Pinned to Ubuntu 24.04 (free GitHub-hosted) so the dynamically linked .node cdylib matches the
+    # Pinned to Ubuntu 24.04-compatible ubuntu-latest (free GitHub-hosted) so the dynamically linked .node cdylib matches the
     # glibc 2.39 floor of ubuntu-latest while remaining forward-compatible with newer ubuntu-latest forks.
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -717,7 +721,7 @@ jobs:
       # also holds the two build inputs outside rust/: the `rust:build` scripts in package.json, and this workflow
       # file (the Bun version, the toolchain step, any build environment), so an edit to either builds again.
       # Pull requests read caches saved on master and on their own earlier runs. Both this job (for GitHub's
-      # cache backend) and the addon job's Linux cell (for Ubicloud's separate cache backend on trusted runs)
+      # cache backend) and the addon job's Linux cell (for GitHub-hosted's separate cache backend on trusted runs)
       # save this key only after the Bun smoke test passes.
       - name: Name the built addon from the rust/ tree
         id: addonkey
@@ -888,7 +892,7 @@ jobs:
             ~/.cargo/git
             rust/target
           key: ${{ steps.cachename.outputs.value }}
-      # Co-located reuse cache save: addon / linux-x64-glibc runs on Ubicloud's separate Actions cache backend
+      # Co-located reuse cache save: addon / linux-x64-glibc runs on GitHub-hosted's separate Actions cache backend
       # for trusted runs, which ubuntu-latest cannot read. Smoke-test freshly built addons here (continue-on-error
       # so addon remains the authoritative smoke gate) and save the reuse key to GitHub's cache only if smoke passes.
       - name: Smoke test freshly built Linux addon before caching on GitHub cache
@@ -954,7 +958,7 @@ jobs:
           name: gbrain-engine-addon-build-linux-x64-glibc
           path: rust/target/addon
       # A job re-run after the seven-day handoff artifact expired takes the same addon from the cache instead: on
-      # GitHub-hosted fork runs first linux-addon's run-id handoff key, and on trusted Ubicloud runs (separate cache
+      # GitHub-hosted fork runs first linux-addon's run-id handoff key, and on trusted GitHub-hosted runs (separate cache
       # backend) the reuse key the addon job's Linux cell saved after its smoke test passed. Otherwise re-run the workflow.
       - name: Take the same addon from the cache when the handoff artifact is gone
         if: matrix.target == 'linux-x64-glibc' && steps.handoff.outcome == 'failure'
@@ -1170,8 +1174,8 @@ jobs:
           export GBRAIN_RUST_ENGINE_ADDON="$PWD/rust/target/addon/gbrain_engine.${{ matrix.target }}.node"
           test -f "$GBRAIN_RUST_ENGINE_ADDON"
           bun rust/smoke/run.ts
-      # Check this runner's own cache backend (Ubicloud on trusted runs, GitHub on forks) before saving:
-      # backfills Ubicloud if a prior run was cancelled after linux-addon saved to GitHub, and skips duplicate saves on forks.
+      # Check this runner's own cache backend (GitHub-hosted on trusted runs, GitHub on forks) before saving:
+      # backfills GitHub-hosted if a prior run was cancelled after linux-addon saved to GitHub, and skips duplicate saves on forks.
       - name: Check whether this cache backend already holds the Linux addon
         id: linuxcachecheck
         if: matrix.target == 'linux-x64-glibc'
@@ -1379,7 +1383,7 @@ jobs:
           name: gbrain-engine-addon-build-linux-x64-glibc
           path: rust/target/addon
       # A job re-run after the seven-day handoff artifact expired takes the same addon from the cache instead: on
-      # GitHub-hosted fork runs first linux-addon's run-id handoff key, and on trusted Ubicloud runs (separate cache
+      # GitHub-hosted fork runs first linux-addon's run-id handoff key, and on trusted GitHub-hosted runs (separate cache
       # backend) the reuse key the addon job's Linux cell saved after its smoke test passed. Otherwise re-run the workflow.
       - name: Take the same addon from the cache when the handoff artifact is gone
         if: steps.handoff.outcome == 'failure'
@@ -1490,7 +1494,7 @@ jobs:
           name: gbrain-engine-addon-build-linux-x64-glibc
           path: rust/target/addon
       # A job re-run after the seven-day handoff artifact expired takes the same addon from the cache instead: on
-      # GitHub-hosted fork runs first linux-addon's run-id handoff key, and on trusted Ubicloud runs (separate cache
+      # GitHub-hosted fork runs first linux-addon's run-id handoff key, and on trusted GitHub-hosted runs (separate cache
       # backend) the reuse key the addon job's Linux cell saved after its smoke test passed. Otherwise re-run the workflow.
       - name: Take the same addon from the cache when the handoff artifact is gone
         if: steps.handoff.outcome == 'failure'

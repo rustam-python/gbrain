@@ -30,9 +30,14 @@ import type { GBrainConfig } from '../config.ts';
 import type { Action } from '../agent-output.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
 import type { Page } from '../types.ts';
-import { opError } from '../ops/contract.ts';
+import { OperationError, opError, verbError } from '../ops/contract.ts';
+import { isHostAbsolutePath } from '../path-confine.ts';
+import { getWorktreeBinding } from '../persistence/ownership.ts';
+import { sourceMirrorReadOnly } from '../persistence/mirror-read-only.ts';
+import { CONNECTOR_BOUND_HINT, CONNECTOR_BOUND_MESSAGE, UNBOUND_PUBLICATION_MESSAGE, UNBOUND_SOURCE_DOCS, unboundPublicationHint } from '../persistence/unbound-source.ts';
 import { readFix } from '../ops/op-fix.ts';
-import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, factsFenceSection, fenceCellReadBackProblem, formatFenceDate, parseFactsFenceFor, renderFactsTable, replaceOrInsertFactsFence, strikeFactRowInPage, upsertFactRow } from '../facts-fence.ts';
+import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, factsFenceSection, fenceCellReadBackProblem, formatFenceDate, parseFactsFenceFor, renderFactsTable, replaceOrInsertFactsFence, strikeFactRowInPage, upsertFactRow, type ParsedFact } from '../facts-fence.ts';
+import { locateOutsideCode } from '../fence-scan.ts';
 import { serializePageToMarkdown } from '../markdown.ts';
 import { isSegmentedPage, pageBodyOverCeilingError } from '../page-body/page-shape.ts';
 import { materializedPage, segmentedOverCeiling } from '../persistence/segmented-apply.ts';
@@ -49,20 +54,22 @@ import type { CompanionPage, PreparedMutation } from '../persistence/coordinator
 import type { WriteRequest } from '../persistence/model.ts';
 import { normalizeTargetFences } from '../fence-repair/import-step.ts';
 import { refuseUnparsedRewrite } from '../fence-repair/refusal.ts';
-import { assertFenceRewritable } from '../fence-shared.ts';
+import { assertFenceRewritable, FenceRewriteRefusal } from '../fence-shared.ts';
+import { endFactRow, factRowEditor, factsTableHoldsText, rowHoldsFact, type IndexedFact } from './fence-in-place.ts';
 import { pageFencesNormalized } from '../fence-repair/report.ts';
 import { withPendingFenceRows } from '../eligibility/fence-overlay.ts';
 import { withPageTierKept } from '../trust/fence-append.ts';
 import { newHoldingPageFrontmatter } from '../trust/page-write.ts';
 import type { TrustTier } from '../trust/tier.ts';
 import { extractFactsFromFenceText, pageFactDate } from './extract-from-fence.ts';
-import { isHoldingSlug } from '../facts-fence.ts';
+import { isHoldingSlug, normalizeClaimWhitespace } from '../facts-fence.ts';
+import type { HeldDrop } from '../persistence/prepared-maintenance.ts';
 import { rememberAcceptsPageCreatedSince } from '../persistence/page-identity.ts';
 import { clearFenceHold, FACT_FENCE_KIND, fenceOwnerKey, readFenceBlocks } from '../generations/fence.ts';
 import { fenceRowOf, withHeldFactsFence, type FenceRowInput } from './unfenced-facts.ts';
 import { rewriteVersionBodies } from './purge.ts';
 import { carriesClaimSql, claimNeedles } from './purge-verify.ts';
-import { withdrawnFact } from './withdrawal-overlay.ts';
+import { dropFactsFenceRows, withdrawnFact } from './withdrawal-overlay.ts';
 
 /**
  * @internal The forced probe of the segmented remember cost test (test/large-pages/remember-cost.test.ts): every fence
@@ -223,9 +230,17 @@ export async function prepareFenceFactAppend(engine: BrainEngine, row: WriteRequ
   const cell = fenceCellFor(fact, rowNum, row.slug);
   const unfenced = snapshot ? (await withHeldFactsFence(engine, row.source_id, row.slug, fenced))[section] : fenced[section];
   // #6385 R12: an entity fence that does not parse cleanly refuses typed instead of losing the rows it skipped.
-  const appended = refuseUnparsedRewrite(target.page, row.slug, row.source_id, () => upsertFactRow(unfenced, cell, page));
-  let next = { ...fenced, [section]: appended.body };
-  if (input.supersede) next = strikeFactRowInPage({ ...next, slug: row.slug }, input.supersede.rowNum, rowNum, input.supersede.validUntil ? formatFenceDate(input.supersede.validUntil) : undefined);
+  // A person's own text in its table refuses it too, except on a holding page: the caller never named that page, and one line there would stop every save (#13031).
+  const besideText = isHoldingSlug(row.slug) && factsTableHoldsText(unfenced, page);
+  let next = refuseUnparsedRewrite(target.page, row.slug, row.source_id, () => {
+    if (!besideText) return { ...fenced, [section]: upsertFactRow(unfenced, cell, page).body };
+    const editor = factRowEditor({ ...fenced, [section]: unfenced, slug: row.slug }, section);
+    editor.append({ ...cell, rowNum });
+    if (input.supersede) editor.strike(input.supersede.rowNum, rowNum, input.supersede.validUntil ? formatFenceDate(input.supersede.validUntil) : undefined);
+    const { compiled_truth, timeline } = editor.page();
+    return { compiled_truth, timeline };
+  });
+  if (input.supersede && !besideText) next = refuseUnparsedRewrite(target.page, row.slug, row.source_id, () => strikeFactRowInPage({ ...next, slug: row.slug }, input.supersede!.rowNum, rowNum, input.supersede!.validUntil ? formatFenceDate(input.supersede!.validUntil) : undefined));
   const clearHold = snapshot !== null && readFenceBlocks(next, 'facts').state === 'parsed';
   const content = serializePageToMarkdown({ ...base, ...next }, snapshot?.tags ?? []);
   // The canonical parser/chunker and durable filesystem publication; the CAS binds this render to the snapshot.
@@ -281,15 +296,60 @@ export async function prepareFenceFactAppend(engine: BrainEngine, row: WriteRequ
 
 
 /**
+ * Fail-closed guard against mutating a file-backed page (`source_path !== null`) without a bound worktree.
+ * Preserves legitimate database-only pages (detached/unbound/mirror-only pages have `source_path === null`,
+ * read-only mirror sources, unbound connector sources, and sources with no checkout root on this host).
+ */
+export async function assertFileBackedRetirementWorktree(
+  engine: BrainEngine,
+  row: Pick<WriteRequest, 'id' | 'request_id' | 'operation' | 'source_id' | 'slug' | 'worktree_id' | 'authority' | 'principal_kind'>,
+  slug: string,
+  sourcePath: string | null | undefined,
+): Promise<void> {
+  if (!sourcePath?.trim() || row.worktree_id) return;
+  const reason = row.authority?.databaseOnlyReason;
+  const strictRetirement = row.operation === 'remember' || row.operation === 'forget' || row.operation === 'forget_fact';
+  if (reason === 'subagent_sandbox') {
+    if (!strictRetirement) return;
+    throw verbError('scope_denied', 'A sandboxed subagent cannot retire a claim in a file-backed page.',
+      'Run this write from the main session instead; nothing was saved.', 'subagent_sandbox');
+  }
+  if (reason === 'disabled_by_config') {
+    if (!strictRetirement) return;
+    throw verbError('unavailable', 'This brain has sync.write_through off, so this write cannot retire a claim in a file-backed page.',
+      'Turn write-through back on (gbrain config set sync.write_through true), then submit the write again with a new request_id; nothing was saved.', 'sync_write_through_off');
+  }
+  if (await sourceMirrorReadOnly(engine, row.source_id)) return;
+  const binding = await getWorktreeBinding(engine, row.source_id, null);
+  if (reason === 'connector_database') {
+    if (!binding) return;
+    throw new OperationError('owner_unavailable', CONNECTOR_BOUND_MESSAGE, CONNECTOR_BOUND_HINT);
+  }
+  if (reason === 'unbound_source') {
+    const error = new OperationError('owner_unavailable', UNBOUND_PUBLICATION_MESSAGE, unboundPublicationHint(row.source_id), UNBOUND_SOURCE_DOCS);
+    error.detail = 'unbound_source';
+    throw error;
+  }
+  if ((!reason || reason === 'no_repo_configured' || reason === 'relative_root') && !binding) {
+    const root = await engine.readSourceLocalPath(row.source_id)
+      || (row.source_id === 'default' ? await engine.getConfig('sync.repo_path') : null);
+    if (!root || !isHostAbsolutePath(root)) return;
+  }
+  throw opError('source_changed', `Page ${slug} is file-backed and cannot be updated without its source worktree.`,
+    `Request ${row.request_id} in source ${row.source_id} was accepted without a canonical worktree binding, so retiring the fence row on file-backed page ${slug} would leave its file on disk out of date; nothing was written. Submit the write again with a new request_id.`,
+    { detail: 'worktree_required', fix: requestReceiptFix(row as WriteRequest) });
+}
+
+/**
  * GBRA-190 G4: the fence row `rowNum` of another page, struck in the same publication as the request's own page (a
  * CompanionPage): remember linking a fact saved without an entity strikes its memory/unattributed row, noting the
  * entity it now lives under, so the file never keeps a row whose facts row the link retired. Null when that page or
  * row is gone (nothing in a file to strike). The page write is prepared unprojected, as remember's own is.
  */
 export async function prepareFenceRowRetirement(engine: BrainEngine, row: WriteRequest, config: GBrainConfig, slug: string,
-  retire: { rowNum: number | readonly number[]; note: string; validUntil: Date | null; forgotten?: boolean; remove?: boolean; drop?: readonly number[]; multiPageTargets?: boolean }, signal?: AbortSignal):
+  retire: { rowNum: number | readonly number[]; note: string; validUntil: Date | null; forgotten?: boolean; remove?: boolean; drop?: readonly HeldDrop[]; multiPageTargets?: boolean; facts?: ReadonlyArray<IndexedFact & { row_num: number | null }> }, signal?: AbortSignal):
   Promise<(CompanionPage & { mutation: PreparedMutation }) | null> {
-  const retired = new Set([retire.rowNum].flat()), drop = new Set(retire.drop ?? []);
+  const retired = new Set([retire.rowNum].flat()), drop = new Set((retire.drop ?? []).map(d => d.row_num));
   const snapshot = await engine.readPageSnapshot(slug, { sourceId: row.source_id, includeDeleted: true });
   if (!snapshot || snapshot.page.deleted_at) return null;
   if (segmentedOverCeiling(snapshot.page)) throw pageBodyOverCeilingError(snapshot.page, `${row.operation} facts fence write`);
@@ -299,15 +359,48 @@ export async function prepareFenceRowRetirement(engine: BrainEngine, row: WriteR
   const fenced = { compiled_truth: target.page.compiled_truth, timeline: target.page.timeline ?? '' };
   const section = (['compiled_truth', 'timeline'] as const).find(key => parseFactsFenceFor(fenced[key], { slug }).facts.some(f => (retired.has(f.rowNum) && f.active) || (drop.has(f.rowNum) && !f.active)));
   if (!section) return null;
-  const until = retire.validUntil ? formatFenceDate(retire.validUntil) : undefined;
   const parsed = parseFactsFenceFor(fenced[section], { slug });
-  refuseUnparsedRewrite(target.page, slug, row.source_id, () => assertFenceRewritable('facts', parsed));
+  for (const planned of retire.drop ?? []) {
+    const now = parsed.facts.find(f => f.rowNum === planned.row_num && !f.active);
+    if (now && !(now.entity === planned.entity && normalizeClaimWhitespace(now.claim) === normalizeClaimWhitespace(planned.claim))) {
+      throw opError('revision_conflict', 'Another struck row took the number of the one this write removes.',
+        `Row ${planned.row_num} of ${slug} in ${row.source_id} changed after request ${row.request_id} was planned; nothing was written. The next maintenance run plans from the current page.`,
+        { fix: requestReceiptFix(row as WriteRequest) });
+    }
+  }
+  await assertFileBackedRetirementWorktree(engine, row, slug, snapshot.page.source_path);
+  const until = retire.validUntil ? formatFenceDate(retire.validUntil) : undefined;
+  // #13277: a connector names the `facts` it ends. A row that has since taken the number of one is not that fact, and is
+  // not ended.
+  for (const fact of retire.facts ?? []) {
+    const now = parsed.facts.find(f => f.rowNum === fact.row_num && f.active);
+    if (now && !rowHoldsFact(now, fact, slug)) {
+      throw opError('revision_conflict', `Facts row ${fact.row_num} on page ${slug} is not the fact this write ends.`,
+        `The page changed after the fact was indexed, so request ${row.request_id} in source ${row.source_id} changed nothing. Submit the write again with a new request_id once the page's facts are indexed again.`,
+        { fix: requestReceiptFix(row as WriteRequest) });
+    }
+  }
+  const beside = factsTableHoldsText(fenced[section], { slug });
+  if (!beside) refuseUnparsedRewrite(target.page, slug, row.source_id, () => assertFenceRewritable('facts', parsed));
   // GST-2492: a forgotten held row is struck as a withdrawal strikes a row (`forgotten: <note>`), so it reads back forgotten;
   // `remove` takes the rows out (a fact moved into a page not every reader can read leaves nothing on the holding page);
   // `drop` takes out struck rows (the withdrawn held rows of an entity that leaves the holding page).
-  const rows = parsed.facts.filter(f => !(drop.has(f.rowNum) && !f.active) && (!retire.remove || !retired.has(f.rowNum) || !f.active)).map(f => !retired.has(f.rowNum) || !f.active ? f : retire.forgotten ? withdrawnFact(f, (retire.validUntil ?? new Date()).toISOString().slice(0, 10), retire.note)
-    : { ...f, active: false, context: [retire.note, f.context?.trim()].filter(Boolean).join(' | '), ...(until ? { validUntil: until } : {}) });
-  const next = { ...fenced, [section]: replaceOrInsertFactsFence(fenced[section], renderFactsTable(rows)) };
+  const end = (f: ParsedFact): ParsedFact => !retired.has(f.rowNum) || !f.active ? f : retire.forgotten ? withdrawnFact(f, (retire.validUntil ?? new Date()).toISOString().slice(0, 10), retire.note)
+    : { ...f, active: false, context: [retire.note, f.context?.trim()].filter(Boolean).join(' | '), ...(until ? { validUntil: until } : {}) };
+  const rendered = () => replaceOrInsertFactsFence(fenced[section], renderFactsTable(parsed.facts
+    .filter(f => !(drop.has(f.rowNum) && !f.active) && (!retire.remove || !retired.has(f.rowNum) || !f.active)).map(end)));
+  const editedBeside = () => {
+    const out = new Set(parsed.facts.filter(f => f.active ? retire.remove && retired.has(f.rowNum) : drop.has(f.rowNum)).map(f => f.rowNum));
+    const { beginIdx, endIdx } = locateOutsideCode(fenced[section], FACTS_FENCE_BEGIN, FACTS_FENCE_END);
+    const blockEnd = endIdx + FACTS_FENCE_END.length;
+    const body = out.size ? fenced[section].slice(0, beginIdx) + dropFactsFenceRows(fenced[section].slice(beginIdx, blockEnd), out) + fenced[section].slice(blockEnd) : fenced[section];
+    return parsed.facts.filter(f => retired.has(f.rowNum) && f.active && !out.has(f.rowNum)).reduce((text, f) => {
+      const struck = endFactRow(text, f.rowNum, end, { slug });
+      if (struck === null) throw new FenceRewriteRefusal('facts', parsed.rewriteWarnings ?? []);
+      return struck;
+    }, body);
+  };
+  const next = { ...fenced, [section]: beside ? refuseUnparsedRewrite(target.page, slug, row.source_id, editedBeside) : rendered() };
   const clearHold = readFenceBlocks(next, 'facts').state === 'parsed';
   const content = serializePageToMarkdown({ ...base, ...next }, snapshot.tags);
   const prepared = await preparePageMutation(engine, { ...row, slug, page_id: snapshot.page.id,

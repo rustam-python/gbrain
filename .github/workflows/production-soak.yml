@@ -2,7 +2,7 @@ name: Production soak
 
 # Production-shaped scale soak (GBRA-174; harness and procedure in
 # scripts/bench/production-soak/README.md). One cell per injected latency, each on
-# its own ephemeral Ubicloud runner (torn down when the job ends): a
+# its own ephemeral GitHub-hosted runner (torn down when the job ends): a
 # deterministic large personal brain with years of git history and
 # database-side drift, Postgres behind a session-mode PgBouncer capped at 25 and
 # a transaction-mode PgBouncer, toxiproxy latency, and the production topology

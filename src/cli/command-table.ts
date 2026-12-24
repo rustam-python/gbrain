@@ -388,7 +388,7 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   { name: 'calibration', phase: 'post-connect', thinClient: 'none', routes_source: true, load: () => import('./commands/calibration.ts') },
   // selfHelp: cathedral-4: transcripts ships its own HELP (the ingest import lane + the v0.29 recent
   // reader). Without this the generic stub hides both.
-  { name: 'transcripts', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, routes_source: true, load: () => import('./commands/transcripts.ts') },
+  { name: 'transcripts', phase: 'post-connect', thinClient: 'route-then-refuse', selfHelp: true, routes_source: true, load: () => import('./commands/transcripts.ts') },
   { name: 'models', phase: 'post-connect', thinClient: 'none', selfHelp: true, load: () => import('./commands/models.ts') },
   // selfHelp: `gbrain takes --help` printed the generic one-line stub, so the nine subcommands
   // (add/update/supersede/resolve/scorecard/calibration/revisit/ extract/search) were undiscoverable
@@ -408,7 +408,7 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   { name: 'founder', phase: 'post-connect', thinClient: 'none', selfHelp: true, load: () => import('./commands/founder.ts') },
   { name: 'profile', phase: 'post-connect', thinClient: 'none', selfHelp: true, json: 'document', load: () => import('./commands/profile.ts') },
   { name: 'think', phase: 'post-connect', thinClient: 'none', selfHelp: true, routes_source: true, load: () => import('./commands/think.ts') },
-  { name: 'recall', phase: 'post-connect', thinClient: 'none', selfHelp: true, routes_source: true, load: () => import('./commands/recall.ts') },
+  { name: 'recall', phase: 'post-connect', thinClient: 'none', selfHelp: true, end_of_options: true, routes_source: true, load: () => import('./commands/recall.ts') },
   // CLI_ONLY: v0.42.58 (#2035 class, caught by the handleCliOnly reachability sweep): full handler
   // at `case 'notability-eval'` but never dispatchable.
   { name: 'notability-eval', phase: 'post-connect', thinClient: 'none', load: () => import('./commands/notability-eval.ts') },
@@ -446,9 +446,14 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   // selfHelp: Apple Contacts writes through GBrain Helper (commands/apple-contacts.ts HELP), docs/guides/apple-contacts.md. Thin client:
   // refused, because the owner signing key and the helper route live on the brain host, never behind a remote brain.
   { name: 'apple-contacts', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/apple-contacts.ts') },
+  // selfHelp: one iMessage attachment's text through GBrain Helper (commands/imessage-attachment.ts HELP), docs/guides/apple-setup.md.
+  // Thin client: refused, because the helper answers only on the Mac itself.
+  { name: 'imessage-attachment', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/imessage-attachment.ts') },
   // selfHelp: published-works catalog CLI (commands/works.ts WORKS_HELP), docs/guides/published-works.md.
   // Thin client: refused on registration/sync/management; remote agents read published works via search and get_page.
   { name: 'works', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/works.ts') },
+  // Read-only external B2/S3/local reference libraries (GBLIB-289767).
+  { name: 'library', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/library.ts') },
   // selfHelp: Wakeshift report-back switch (commands/wakeshift.ts HELP), docs/guides/wakeshift.md. Thin client: only
   // `watch` routes (watch_job / watch_write_request / watch_cron over MCP); the rest writes the host file plane and key.
   { name: 'wakeshift', phase: 'post-connect', thinClient: 'route-then-refuse', selfHelp: true, load: () => import('./commands/wakeshift.ts') },

@@ -4,7 +4,7 @@
 <!-- Regenerate: bun run scripts/generate-tool-catalog.ts -->
 <!-- Freshness-guarded by scripts/check-tool-catalog-fresh.sh (bun run verify). -->
 
-Every non-localOnly operation on the MCP surface: 200 tools across 33 areas. **Starter** marks membership in the ~35-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
+Every non-localOnly operation on the MCP surface: 204 tools across 35 areas. **Starter** marks membership in the ~37-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
 
 ## action-ledger
 
@@ -55,6 +55,13 @@ Every non-localOnly operation on the MCP surface: 200 tools across 33 areas. **S
 | `chronicle_on_this_day` | Life Chronicle: events from the same calendar day in PRIOR years ("on this day"). | read |  |  |
 | `chronicle_since` | Life Chronicle: events + timeline entries on or after a date, optionally filtered by event kind. | read |  |  |
 | `volunteer_chronicle` | Life Chronicle agent-orientation: the recent timeline (last N days) + the current validity-resolved ontology for the named entities, in one zero-LLM payload, so an agent orients before acting. | read |  |  |
+
+## continuity
+
+| Tool | Description | Scope | Starter | Gate |
+|---|---|---|---|---|
+| `action_propose` | Proposal-only worker submission of an outbound action intent (always starts in proposed state). | write |  |  |
+| `task_context` | Read-only lookup of the active cross-harness task, append-only owner corrections, pending action intents, and bounded Turn-1 continuity envelope (<= 2 KB). | read |  |  |
 
 ## correct
 
@@ -151,6 +158,13 @@ Every non-localOnly operation on the MCP surface: 200 tools across 33 areas. **S
 | `watch_cron` | This tool notifies you: it has gbrain wake this conversation through Wakeshift the next time the named cron reports its run (ok or failed) with gbrain wakeshift emit. | admin |  | `mcp.publish_wakeshift` |
 | `watch_job` | This tool notifies you: it has gbrain wake this conversation through Wakeshift when job id finishes (completed, failed, dead or cancelled), so you can stop polling. | admin |  | `mcp.publish_wakeshift` |
 | `watch_write_request` | This tool notifies you: it has gbrain wake this conversation through Wakeshift when your write request settles (committed, failed, conflict or cancelled), so you can stop polling get_write_request after write_pending. | write |  | `mcp.publish_wakeshift` |
+
+## libraries
+
+| Tool | Description | Scope | Starter | Gate |
+|---|---|---|---|---|
+| `library_cite` | Reopen and cryptographically verify a cit:v1 reference-library citation from read-only storage or local cache. | read | yes |  |
+| `library_list` | List attached external reference libraries authorized for this caller (read-only). | read | yes |  |
 
 ## links
 

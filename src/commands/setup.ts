@@ -47,6 +47,7 @@ import { writeCliError } from '../cli/cli-error.ts';
 import { hostedOptionMuted, hostedOptionNotice, writeHostedOption } from '../core/onboard/hosted-option.ts';
 import { writeJsonDocument } from '../core/cli-force-exit.ts';
 import { configDir, gbrainPath, isThinClient, loadConfig, loadConfigFileOnly, type GBrainConfig } from '../core/config.ts';
+import { tryLoadConfig } from '../cli/safe-config.ts';
 import { absoluteGbrainBin, resolveGbrainBin } from '../core/gbrain-bin.ts';
 import { exitCodeForCode } from '../core/error-catalogue.ts';
 import { parseStdioMemberFlag } from '../core/stdio-member-flag.ts';
@@ -63,7 +64,7 @@ import { ACCESS_ID_RE } from '../core/access/principals.ts';
 import { peekLock } from '../core/pglite-lock.ts';
 import { claudePluginProvidesName, codexPluginProvidesName } from '../core/bootstrap/plugin-lanes.ts';
 import { claudeUserSettingsPath, type ClaudeHookEvent } from '../core/bootstrap/host-specs.ts';
-import { readHarnessReceiptState } from '../core/bootstrap/format.ts';
+import { harnessReceiptProblem, readHarnessReceiptState } from '../core/bootstrap/format.ts';
 import { smokeStdioRegistration } from './doctor/checks/harness-wiring.ts';
 import { finishFreshSetupMigrations } from './setup-migrations.ts';
 import { memoryLine, type MemoryCheck } from './init-first-value.ts';
@@ -545,6 +546,8 @@ export async function runSetup(argv: string[], deps: { openclaw?: { bin?: string
     return 1;
   }
   const brainHome = configDir();
+  const damaged = flags.remove ? null : harnessReceiptProblem(brainHome);
+  if (damaged) return refuse(ownerConflict('harness_record_unreadable', damaged, { actor: 'user', why: 'Setup cannot tell what `gbrain bootstrap harness` already connected for this install.', user_message: damaged }), out);
   const teamSource = flags.source ?? (process.env.GBRAIN_SOURCE && isValidSourceId(process.env.GBRAIN_SOURCE) ? process.env.GBRAIN_SOURCE : null);
   if (flags.teamRun && !cfg && teamSource && teamSource !== 'default') {
     return refuse(opError('invalid_params', `A brand-new brain has only the source default, so the team template cannot use source ${teamSource}. Nothing was written.`,
@@ -1128,7 +1131,7 @@ function skillsFor(harness: BrainFirstHarness, flags: SetupFlags, launcher: stri
   if (harness === 'cursor' && flags.skillResolver === 'on' && brainFirst?.decision.value !== 'declined') return null;
   const target = brainFirstTarget(harness, { ...where, workspace: flags.workspace });
   if ('error' in target) return null;
-  return installerSkillsBlock({ target, launcher, writer: `gbrain setup ${harness}`, brainFirstDeclined: brainFirst?.decision.value === 'declined', skillLoading: flags.skillLoading, audience: isThinClient(loadConfig()) ? 'downstream' : 'owner', dryRun: flags.dryRun });
+  return installerSkillsBlock({ target, launcher, writer: `gbrain setup ${harness}`, brainFirstDeclined: brainFirst?.decision.value === 'declined', skillLoading: flags.skillLoading, audience: isThinClient(tryLoadConfig()) ? 'downstream' : 'owner', dryRun: flags.dryRun });
 }
 
 function removeSkillsFor(harness: BrainFirstHarness, where: { scope?: WiringScope; projectDir?: string }, flags: SetupFlags): SkillsBlockOutcome | null {
@@ -1483,7 +1486,7 @@ function turnRuleHookFor(harness: TurnRuleHarness, off: boolean, flags: SetupFla
 }
 
 function turnHookNotLoaded(harness: string, check: TurnHookVerdict, rerun: string[]): OperationError {
-  const fix = turnHookFix(harness, rerun);
+  const fix = turnHookFix(harness, rerun, check.reason);
   return opError('turn_hook_not_loaded', `The per-turn gbrain hook for ${harness} is not active: ${check.message}.${TURN_HOOK_NATIVE_INSPECT[harness] ? ` The harness's own check: ${TURN_HOOK_NATIVE_INSPECT[harness]}.` : ''}`, fix.why, { reason: check.reason, docs: 'docs/guides/repair.md#turn-hook-not-loaded', fix });
 }
 

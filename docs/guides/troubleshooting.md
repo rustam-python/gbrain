@@ -30,8 +30,9 @@
 | Facts extraction or embedding reports `(cause=AIConfigError model_not_found)` or `gbrain models doctor` says `model_not_found` while the key is valid | the provider refused the model, not the key (a 404, or a 403 "project does not have access to model"): the fix text names the config key that selected the model when the gateway knows it ("Selected via models.tier.reasoning. Fix: gbrain config set …"; an env var or config.json pin says what to clear); otherwise check the model id with `gbrain models`, enable the model for the project in the provider console or set another model (`gbrain config set models.facts <provider:model>`) | user (provider console); agent for the config change, after the user agrees | none | `gbrain models doctor` reports the model `ok` |
 | Doctor `links_extraction_lag` or sync says "N page(s) have un-extracted edges" | `gbrain extract --stale --dry-run --json`, then on the host `gbrain extract --stale --catch-up [--source-id <id>]` | user above 120 s, else agent | none | dry run: `actionable: 0` |
 | Doctor `links_extraction_lag` says "N page(s) failed link extraction 3 runs in a row and are held", or `extract --stale` lists failed pages | Read each page's code (`unknown_source`: the page's source row is gone; restore the source or delete the page), fix the cause, then `gbrain extract --stale [--source-id <id>] --retry-held` | agent | none | `gbrain extract --stale --dry-run --json`: `held: 0` |
+| [Links into a folder went missing after a past permission or mount outage (`EACCES`/`EIO`), while `doctor --only links_extraction_lag` and `extract --stale` show nothing stale](#unreadable-folder-dropped-links) | restore permissions (or append a subtree glob to `sync.exclude`), then run `gbrain extract links --source db [--source-id <id>]` (preferred) or `gbrain extract links --source fs --dir <git-root> [--source-id <id>]`; run `gbrain sync --full` only if files inside the unreadable folder were also missed | agent | none | `gbrain backlinks <target-slug>` or `gbrain entity <slug>` shows the restored links |
 | `gbrain apply-migrations --yes` or `gbrain upgrade` stops with `Migration <N> … exhausted retries` / SQLSTATE 57014 and the schema stays behind (`migrations_pending`, reason `still_behind`) | upgrade first (#7108: long backfills run in committed batches), then follow the error's or doctor `schema_version`'s `fix` ([migration statement timeout](#migration-statement-timeout)) | agent; a longer `--statement-timeout` or ending a session only after the user agrees | none for a rerun | `gbrain doctor --only schema_version --json` |
-| `gbrain apply-migrations`, `gbrain upgrade` or `gbrain init` stops with `foreign_table` ("`<schema>.<table>.<column>` is `<type>`, but gbrain's `<table>` needs `<type>`"), or an older release stopped at v210 with `operator does not exist: timestamp with time zone > bigint` | a table another application created under one of gbrain's names (`oauth_tokens`, `oauth_clients`, `oauth_codes`) is in the same schema; nothing was changed. Ask the user, then move that table or give gbrain its own database ([foreign table](#foreign-table)) and run `gbrain apply-migrations --force-schema --yes` | user (the other application's table); agent for the rerun | none for the rerun | `gbrain doctor --only schema_version --json` |
+| `gbrain apply-migrations`, `gbrain upgrade` or `gbrain init` stops with `foreign_table` ("`<schema>.<table>.<column>` is `<type>`, but gbrain's `<table>` needs `<type>`", or "`<schema>.<table>` already exists and gbrain doesn't recognise it as part of a brain"), or an older release stopped at v210 with `operator does not exist: timestamp with time zone > bigint` | a table another application created under one of gbrain's names (`oauth_tokens`, `oauth_clients`, `oauth_codes`, `libraries`, `library_grants`, `library_session_taint`; on a first setup any gbrain table, such as `config`, `pages` or `files`) is in `public` or on gbrain's `search_path`; nothing was changed. If the brain should already be there, move nothing and check the database URL first. Otherwise ask the user, then move that table or give gbrain its own database ([foreign table](#foreign-table)) and run `gbrain apply-migrations --force-schema --yes`, or the same `gbrain init` again if that is what stopped | user (the other application's table); agent for the rerun | none for the rerun | `gbrain doctor --only schema_version --json` |
 | A gbrain call failed with a code you don't recognize | follow `fix.next` ([protocol](../protocol/AGENT_OPERATOR_v1.md)); `gbrain errors <code>` | agent | as the fix's `consent` | the fix's `verify` |
 | A graph read omits a relationship you know existed, or says someone still works somewhere they left | the default read returns relationships true today: repeat with `status: "all"` or `as_of`; to record an end, add a dated timeline line (`Ended works_at [[companies/x]]`) or `add_link ... valid_until` ([temporal edges](temporal-edges.md)) | agent | none | `gbrain doctor --only edge_validity --json` |
 | A command exited 3 (`confirmation_required`) | relay `user_message`; run `fix.command` only after the user agrees | agent, after the user agrees | the payload's `effects` | the fix's `verify` |
@@ -81,6 +82,7 @@
 | Background work (autopilot, jobs, connector syncs) refused `owner_unavailable` "Background writes to source <id> are paused: its canonical owner could not be verified" or "its worktree is recovering" | run the fix, `gbrain sources writer status --source <id> --json`, which names what the source waits on; a deleted owner marker (`.gbrain-owner.json`) is repaired by a writer self-transfer, the user's decision. Nothing was submitted and no request id was used; interactive writes are unaffected | agent; the self-transfer after the user agrees | none to inspect | the same status read shows an active binding; the next background run admits |
 | Doctor warns `purge_parked_pages` | a park an older gbrain wrote is retried once by the next purge run after an upgrade and is not counted; for the rest, fix the cause each page's last error names, preview `gbrain pages purge-deleted --retry-parked --dry-run --json`, then with the user's agreement run `gbrain pages purge-deleted --retry-parked --yes` | agent, after the user agrees | `destructive` | `gbrain doctor --only purge_parked_pages --json` |
 | Doctor warns `purge_mirror` | some purges of the last 30 days have no line in the purge mirror this process uses (`<config dir>/purge-events.jsonl`), so a restore from an older backup would not replay them; gbrain ran in a home directory removed after the run, or on another machine. Run every gbrain writer with `GBRAIN_HOME` set to one durable directory | brain host operator | none | `gbrain doctor --only purge_mirror --json` |
+| Doctor warns `claimed_folder_sync`, or `gbrain sync` refuses `writer_coordinator_required` on a brain that never activated managed persistence | the folder was claimed for managed writing, so classic sync is fenced and edits made there by hand do not reach the brain; [release the claim or activate](../architecture/topologies.md#pre-activation-claims). A folder gbrain claimed by itself on the first save syncs normally |
 | Doctor warns `derived_origin_parked` | a soft-deleted page is kept from the purge because a page derived from it could not be labelled private; fix the cause the reason names, or preview the blocking page's own label with the fix's `gbrain repair visibility --source <id> --slug <page>`; the next purge labels the rest and frees the page, and the purge after removes it (a consented `gbrain pages purge-deleted --yes` does both). A page whose own `gbrain delete <slug> --purge` was held is named with `gbrain delete <slug> --purge --source-id <id>`: run it again as a new request once the blocking page is labelled, so the purge tombstones are written | agent | none (the preview writes nothing) | `gbrain doctor --only derived_origin_parked --json` |
 | [`gbrain repair fences` skipped a file `sync_in_progress` while a sync runs](repair.md#fence-repair-during-a-sync) | nothing: a write in flight or the running sync's frozen manifest still names that file; every other candidate repairs now and the next run picks this one up (`gbrain sync --source <id> --no-pull` finishes the sync) | agent | none | `gbrain doctor --only fence_integrity --json` |
 | [A Google or GitHub item is held (`connector_held_items`)](#held-connector-items) | `gbrain sources status <id>`, fix the cause, then `gbrain sources retry-held <id>` and `gbrain sync --source <id>` | agent, after the user agrees | `egress` (fetches from the provider again) | `gbrain doctor --only connector_held_items --json` |
@@ -112,10 +114,12 @@
 | [An outdated build (brainstorm `judge_failed`, lost tags, Windows `ENOTFOUND`)](#outdated-build) | `gbrain upgrade`, then the steps in [recover after upgrading](repair.md#recover-after-upgrading-to-this-release) | agent, after the user agrees | `persistent_install` when it rewrites services | `gbrain --version`, then `gbrain doctor --json` |
 | [Pages wait for fact extraction (`facts_drain_deferred`, reason `no_key`)](facts-drain.md#deferrals) | relay the fix's `user_message`; the user adds a chat provider key (`gbrain providers list`); queued pages run on the next drain | user | `credentials`, `paid` | `gbrain doctor --only facts_drain --json` |
 | [Fact extraction stopped at a spend cap (`facts_drain_deferred`, reason `budget_exhausted`, `daily_budget_exhausted` or `job_over_budget`)](facts-drain.md#deferrals) | nothing (the jobs wait for the next run or day), or `gbrain config set facts.drain_budget_usd <usd>` / `facts.drain_daily_budget_usd <usd>` | agent, after the user agrees to raise a cap | `paid` | `gbrain doctor --only facts_drain --json` |
+| [macOS LaunchAgent cannot read a source on `/Volumes/...` (`source_root_unreadable`, `EPERM`/`EACCES`)](#macos-removable-volume-tcc) | re-authorize the upgraded executable for **Removable Volumes** in System Settings -> Privacy & Security -> Files & Folders (do not grant broad Full Disk Access), or switch to a Bun package install (`bun install -g github:garrytan/gbrain#stable`) to avoid per-release `cdhash` churn | user (macOS host) | none | `gbrain doctor --only default_source_local_path --json` and `gbrain doctor --only commit_notifier --json` |
 | [Writes to the same pages keep refusing `source_changed` (`file_database_drift`), the conflict receipts pile up, or doctor `maintenance_write_drift` warns](#maintenance-write-drift) | `gbrain sources reconcile <id> --brain host --audit --conflicts` lists the pages; `gbrain repair file-drift --source <id> --all-drifted --prefer file` (or `--slug <slug>`, `--prefer database`) previews the resolution and prints the apply command ([file drift](repair.md#file-drift)) | agent; the apply after the user agrees | none to preview | `gbrain doctor --only maintenance_write_drift --json` is ok |
 | [A write refuses `source_changed` "The canonical file was removed outside coordinated publication." (`canonical_file_missing`), or doctor `ghost_pages` warns](#ghost-pages) | `gbrain pages ghosts --source <id>` lists the ghost pages; keep one by restoring its file at the recorded path and syncing, or preview `gbrain repair ghost-pages --source <id>` and apply the printed `--apply --expect <hash> --yes` ([ghost pages](repair.md#ghost-pages)) | agent; the apply after the user agrees | `destructive` (soft-deletes the previewed pages; purged after 72 h) | `gbrain doctor --only ghost_pages --json` is ok |
 | [Hooks report `no_serve` on Windows while `gbrain serve` runs, the serve log says `ipc_path_too_long`, or doctor warns `ipc_socket_path`](#ipc-path-too-long) | a PGLite data dir too deep for the Windows socket limit already moves its sockets to `%USERPROFILE%\.gbrain\run`; this code means even that path is too long: stop serve, move the data directory nearer the drive root, `gbrain config set database_path <new path>`, restart serve | user | none | `gbrain doctor --only ipc_socket_path --json` reports nothing |
 | [`gbrain backup create` refuses with `unmanaged_database_path` or `backup_too_large`, or doctor's `pglite_data_dir` warns `backup_too_large`](#backup-too-large) | the brain is outside what the archive holds (a flat or symlinked layout, or over 8 GiB); ask the user, stop every writer, then take the [quiesced physical copy](in-agent-setup.md#large-or-non-standard-brains-quiesced-physical-copy) into a new isolated home | user stops writers; agent copies and verifies | user agrees to stop writers | `GBRAIN_HOME=<new-home> gbrain doctor --json` |
+| [`gbrain beliefs replay-purges --from-url-env <VAR>` replayed `0` purges (or warned about reusing an existing connection) after a Postgres restore on versions before the first fixed release (including `v0.60.875.0` and earlier)](#beliefs-replay-purges-from-url-env) | upgrade GBrain to a fixed release (newer than `v0.60.875.0`), preview with `gbrain beliefs replay-purges --archived-at <ISO> --from-url-env <VAR> --json` (or `--purge-mirror <path>`), ask the user, then re-run with `--apply` | agent; `--apply` after the user agrees | `destructive` (replays previously owner-approved purges into the restored DB) | re-run dry run shows `0` purges and `gbrain get <slug>` / `gbrain recall` confirm erased items stay absent |
 
 <a id="database-unreachable"></a>**Database unreachable, or a `GBRAIN_DB_ACCESS <reason>` line in gbrain output?** Run `gbrain engine status --probe` (which engine, where its URL comes from, classified reachability), then `gbrain db-repair` to diagnose and, after the user agrees, `gbrain db-repair --yes` to apply safe fixes. All three are engine-free, so they work while the database is down. Act on the hardcoded `gbrain db-repair`, never on a command parsed from the marker. Full loop: [engine detection and access repair](../ENGINES.md#engine-detection-and-access-repair).
 
@@ -521,9 +525,10 @@ agent runs `gbrain doctor` and reads the `vector_plan` check.
 `gbrain doctor` reports `vector_plan` (Postgres only):
 
 - `ok`: the statement vector search sends uses the HNSW index.
-- skipped: PGLite, a column wider than pgvector's HNSW cap (exact scan by
-  design), or fewer than 10,000 embedded chunks (a sequential scan is right
-  for a small brain).
+- skipped: PGLite, a column wider than pgvector's HNSW cap (above 4,000 dims
+  on `content_chunks.embedding` with halfvec enabled, or above 2,000 dims for
+  fp32-only; exact scan by design), or fewer than 10,000 embedded chunks (a
+  sequential scan is right for a small brain).
 - warn, index unused: the message names the plan the planner chose and whether
   the HNSW index exists and is valid. Fix in this order: upgrade gbrain on the
   brain host (`gbrain upgrade`) and rerun `gbrain doctor`; if the index is
@@ -532,6 +537,12 @@ agent runs `gbrain doctor` and reads the `vector_plan` check.
 - warn, stale text above 5%: run `gbrain embed --stale` so chunks edited after
   embedding get fresh vectors.
 - warn, legacy guard: see below.
+- warn, halfvec upgrade deferred or fallback (`halfvec_deferred_disk`,
+  `halfvec_deferred_dsm`, `halfvec_retry_exhausted`, `halfvec_fallback`):
+  search stays on canonical fp32; follow the printed `gbrain maintain --safe`
+  or `gbrain embeddings halfvec build` command, or opt out with
+  `gbrain config set search.vector_halfvec_index false`
+  ([halfvec expression index](../ENGINES.md#vector-halfvec-index)).
 
 **Legacy guard (temporary rollback).** Vector search checks content freshness
 outside the HNSW candidate scan. `search.vector_legacy_guard` restores the older
@@ -812,17 +823,28 @@ type, for example v210 with `operator does not exist: timestamp with time zone >
 migration, and stops with `foreign_table`, naming the table, the column, the type it
 found and the type gbrain needs. Nothing was changed.
 
+A first setup (`gbrain init`) is stricter. When neither `public` nor any other schema on
+gbrain's `search_path` holds a brain yet, it stops if any table or view there has the name of one gbrain creates,
+whatever its columns, and names each one. Other commands stop the same way when
+`GBRAIN_DATABASE_URL` points at such a database. Older releases adopted a shared `config` table, overwrote its `version`
+and added their own settings, or added columns to `pages`, `sources` and `facts` (#13352).
+Tables with other names are fine, and a database that already holds a brain is
+never stopped by this. If your brain should be there, move nothing: check the database
+URL, or restore the tables it lost.
+
 The table holds the other application's data, so ask the user before touching it:
 
-1. Give gbrain a database of its own, or move the other table to a schema of its own.
-   Moving takes its indexes and constraints along:
+1. Give gbrain a database of its own, or move the other table to a schema of its own
+   that is neither `public` nor on gbrain's `search_path`. Moving takes its indexes and constraints along:
    ```sql
    CREATE SCHEMA other_app_example;
    ALTER TABLE public.oauth_tokens SET SCHEMA other_app_example;
    ```
    Then point that application at the new schema (for example
    `ALTER ROLE other_app_role SET search_path = other_app_example, public`).
-2. Run `gbrain apply-migrations --force-schema --yes`. It replays the schema, which
+2. If a first `gbrain init` is what stopped, run the same command again: it saved no
+   configuration, so there is no brain to migrate yet. Otherwise run
+   `gbrain apply-migrations --force-schema --yes`. It replays the schema, which
    creates gbrain's own table, and then applies the pending migrations. Since #9191
    this works on a rerun too: the rerun used to skip the replay, so a table the replay
    creates stayed missing (`relation "oauth_tokens" does not exist`).
@@ -1253,3 +1275,147 @@ Recovery never moves or deletes files, pages, or databases automatically:
 6. If you previously installed scheduled host upkeep, refresh the wrapper so it pins `--brain host`: `gbrain maintain --schedule --yes`
 
 While recovering, explicit `--brain host` or `--brain <id>` flags continue to work. Verify with `gbrain doctor --only mount_path_boundary --json`.
+
+## macOS removable volume blocked by TCC (EPERM / EACCES)
+
+<a id="macos-removable-volume-tcc"></a>
+
+When `gbrain serve --http` (or `gbrain sync` / `gbrain import` / `gbrain autopilot`) runs under a macOS user LaunchAgent and a configured source or brain directory lives on an external SSD or other removable volume (`/Volumes/<name>/...`, excluding the root/Data boot volume), macOS Transparency, Consent, and Control (TCC) can reject directory reads with `EPERM` (`Operation not permitted`) or `EACCES` (`Permission denied`).
+
+**Why this happens after an upgrade:** official standalone `gbrain-darwin-arm64` release binaries currently carry Bun's ad-hoc Mach-O signature. macOS ties `Removable Volumes` TCC grants for ad-hoc binaries to the binary's `cdhash`, so replacing the standalone binary in place invalidates the grant until the new binary is authorized again. *(Apple Developer ID signing with a stable designated requirement is evaluated separately.)*
+
+GBrain fails loudly instead of silently treating a blocked volume as an empty directory:
+- `gbrain sync`, `gbrain import`, and managed sync refuse with `source_root_unreadable` (`permission_denied`), naming the exact path and OS error.
+- The background commit notifier under `gbrain serve` / `gbrain serve --http` logs the error immediately and marks the source `operator_blocked` (`macos_removable_volume_tcc`) instead of silently skipping it.
+- `gbrain sync --all --missing-path skip` never silently skips a TCC-blocked removable volume as absent.
+
+**How to diagnose and recover without granting broad filesystem access:**
+
+1. Confirm which source path(s) are blocked (note that macOS grants Removable Volumes TCC per calling principal, so an interactive Terminal can pass `default_source_local_path` while the `launchd` LaunchAgent stays `operator_blocked` — check `commit_notifier` and `sync status --source <id>` for the LaunchAgent's durable view):
+   ```bash
+   gbrain doctor --only commit_notifier --json
+   gbrain sync status --source <id> --json
+   gbrain doctor --only default_source_local_path --json
+   ```
+2. Re-authorize **only** scoped **Removable Volumes** access (avoid granting broad **Full Disk Access** when Removable Volumes suffices):
+   - Open **System Settings -> Privacy & Security -> Files & Folders** on the macOS host and enable **Removable Volumes** for the upgraded executable (or trigger the scoped prompt once from an interactive session running the upgraded binary against the volume, then restart the LaunchAgent).
+3. To avoid per-release `cdhash` churn on future upgrades, prefer the Bun package install (`bun install -g github:garrytan/gbrain#stable`) under either GBrain's built-in `com.gbrain.serve` LaunchAgent or a declared external LaunchAgent (`gbrain config set self_upgrade.serve_launcher external`). See [macOS LaunchAgent with sources on a removable volume](upgrades-auto-update.md#macos-launchagent-removable-volumes).
+4. Verify background LaunchAgent access recovered:
+   ```bash
+   gbrain doctor --only commit_notifier --json
+   gbrain sync status --source <id> --json
+   gbrain doctor --only default_source_local_path --json
+   gbrain sources writer movement
+   ```
+
+## Recovering links dropped during a past unreadable-folder sync or extract
+
+<a id="unreadable-folder-dropped-links"></a>
+
+Current builds fail closed when directory or nested-metafile enumeration hits `EACCES`, `EPERM`, or `EIO`: incremental `gbrain sync` holds `last_commit`, preserves saved links, leaves affected pages stale, and recovers automatically on the next ordinary `gbrain sync` after permissions return.
+
+**Why pre-fix damage is invisible to `doctor` and `extract --stale`:** on builds prior to this fix, incremental `gbrain sync` and `gbrain extract --source fs` swallowed directory read errors, built a truncated slug set, pruned saved links pointing into the unreadable folder, and still stamped affected pages fresh (`links_extracted_at >= updated_at`); incremental `gbrain sync` also advanced `last_commit`. Because those pages look fresh, neither `gbrain doctor --only links_extraction_lag` nor `gbrain extract --stale` flags or re-extracts them.
+
+**How to recover a previously affected brain (unaffected brains need no action):**
+
+1. Restore directory and file permissions on disk first. If a folder is intentionally unreadable and should never be synced or extracted, inspect any existing `sync.exclude` entries and append the folder's full subtree glob (because `config set` replaces the whole value):
+   ```bash
+   gbrain config get sync.exclude
+   gbrain config set sync.exclude "<existing>,<folder>/**"
+   ```
+2. Rebuild links across all pages without relying on staleness stamps (use `extract links`, not `extract all --source fs`, because `extract all --source fs` drains only stale pages on managed brains):
+   - **Preferred (reads stored pages directly from the database across PGLite and PostgreSQL, works on both managed and classic brains and scoped sources, and avoids timeline writer-host checks):**
+     ```bash
+     gbrain extract links --source db [--source-id <id>]
+     ```
+   - **Filesystem alternative (once local permissions are restored; walks the Git root and fails closed if any in-scope path remains unreadable; prefer `--source db` for subpath-scoped sources):**
+     ```bash
+     gbrain extract links --source fs --dir <git-root> [--source-id <id>]
+     ```
+3. Run `gbrain sync --full [--source <id>]` **only** if markdown files inside the formerly unreadable folder were also missed during import. When target pages were already in the database before the outage, step 2 alone restores the missing links.
+4. Verify restored edges with `gbrain backlinks <target-slug>` or `gbrain entity <slug>`.
+
+## Replaying purges after a Postgres restore on affected releases
+
+<a id="beliefs-replay-purges-from-url-env"></a>
+
+On GBrain versions before the first fixed release (including `v0.60.875.0` and earlier), `gbrain beliefs replay-purges --archived-at <ISO> --from-url-env <VAR>` opened the pre-restore Postgres engine without an isolated pool, so it silently reused the restored database's already-open module singleton instead of reading `<VAR>`. Because the restored database predated the purges, the command reported `0 purge(s)` (often alongside a stderr warning that it was reusing an existing connection) and left purged pages and facts live after point-in-time recovery (PITR).
+
+Current builds open an isolated single-connection pool for `--from-url-env` (closing it on exit or error), refuse when `--from-url-env` points to the active restored target database itself (by normalized URL or live read-only Postgres identity), and fail closed with `database_url_mismatch` whenever a module-singleton `connect()` receives a different `database_url`.
+
+**Who needs to act:** operators who ran `gbrain beliefs replay-purges --from-url-env` after a Postgres restore on versions before the first fixed release (including `v0.60.875.0` and earlier). Brains on PGLite, Postgres restores replayed from `--purge-mirror`, and brains with no post-backup purges are unaffected.
+
+**Safe recovery and verification steps:**
+
+1. Upgrade GBrain to a fixed release (newer than `v0.60.875.0`) and confirm the active version:
+   ```bash
+   gbrain --version
+   ```
+2. Keep `DATABASE_URL` (or your configured brain URL) pointed at the **restored** Postgres database, and export the **pre-restore** database URL in a separate environment variable (never pass the URL on argv):
+   ```bash
+   export PRE_RESTORE_DATABASE_URL="postgres://..."
+   ```
+   If the pre-restore Postgres instance is no longer available, check whether the brain host still holds `<brain home>/.gbrain/purge-events.jsonl` and substitute `--purge-mirror <absolute path>` for `--from-url-env PRE_RESTORE_DATABASE_URL` below.
+3. Run a read-only dry run first using the restored backup's creation timestamp:
+   ```bash
+   gbrain beliefs replay-purges --archived-at <backup-ISO-time> --from-url-env PRE_RESTORE_DATABASE_URL --json
+   ```
+   Confirm that no `called with a different database_url` warning appears and inspect `replays` and `state` in the JSON output to verify the missing post-backup purges are now detected.
+4. After reviewing the dry-run output with the user, apply the replay:
+   ```bash
+   gbrain beliefs replay-purges --archived-at <backup-ISO-time> --from-url-env PRE_RESTORE_DATABASE_URL --apply --json
+   ```
+5. Verify that previously purged data is erased and no pending purges remain (read-only):
+   - Re-run the dry run from step 3 and confirm `replays` is empty (`0 purge(s)`).
+   - Check known purged slugs and topics with `gbrain get <slug>` (must return not found) and `gbrain recall "<topic>" --json` (must return no resurrected facts).
+6. If neither the pre-restore Postgres database nor `purge-events.jsonl` was retained, automatic replay cannot reconstruct the purge list. Audit known erased slugs or facts manually with `gbrain get <slug>` / `gbrain recall "<topic>" --json` and re-run `gbrain delete <slug> --purge` (one page at a time with explicit owner approval) or `gbrain forget <fact-id> --purge` (with explicit owner approval) for any resurrected purged facts.
+
+## Detecting and recovering pages soft-deleted by phantom redirect with unmoved data
+
+<a id="phantom-redirect-residue"></a>
+
+On GBrain versions before the first fixed release (since `v0.35.8.0`), the phantom-redirect pass in `extract_facts` / `dream` checked only body text, `timeline_entries.page_id`, and custom frontmatter keys beyond `title`/`type`/`tags`. Root stub pages (`<slug>.md` without a folder prefix) that matched a prefixed canonical page (`people/<slug>-...`) and carried unmoved data — file attachments (`files`, bound or slug-only), `raw_data`, `entity_identities`, `takes`, non-empty `tags`, `timeline_entries.event_page_id`, `link_transitions`, `page_aliases`, `open_loops`, or related records — could be soft-deleted and then cascade-deleted when retention expired.
+
+Current builds block phantom redirect whenever any unmoved record exists (re-checked under `FOR UPDATE` at both unmanaged and managed destructive boundaries) and hold already-soft-deleted phantom tombstones carrying unmoved data out of automatic retention purges (`phantom_redirect_residue_unreviewed`). **Never set `GBRAIN_PHANTOM_REDIRECT_LIMIT=0` as a workaround** — non-positive values silently fall back to the default limit of `50`.
+
+**1. Check for recoverable pre-purge tombstones (still inside retention or held by automatic purge):**
+
+Run a read-only preview first:
+
+```bash
+gbrain pages purge-deleted --older-than 0h --dry-run --json
+```
+
+Look for `phantom_residue_unreviewed > 0` and `phantom_residue_pages` (`[{ "source_id", "slug" }]`), or `blocked` entries with `code: "phantom_redirect_residue_unreviewed"` in cycle purge output. On PostgreSQL or PGLite you can also inspect soft-deleted root pages with a `rename` slug alias inside a `BEGIN READ ONLY` transaction:
+
+```sql
+BEGIN READ ONLY;
+SELECT p.id, p.source_id, p.slug, p.deleted_at, sa.canonical_slug,
+       (SELECT count(*) FROM files f WHERE f.page_id = p.id OR (f.page_id IS NULL AND f.page_slug = p.slug AND (f.source_id = p.source_id OR f.source_id IS NULL))) AS files_n,
+       (SELECT count(*) FROM raw_data r WHERE r.page_id = p.id) AS raw_data_n,
+       (SELECT count(*) FROM entity_identities ei WHERE ei.page_id = p.id) AS identities_n,
+       (SELECT count(*) FROM takes t WHERE t.page_id = p.id) AS takes_n,
+       (SELECT count(*) FROM tags tg WHERE tg.page_id = p.id) AS tags_n
+FROM pages p
+JOIN slug_aliases sa ON sa.source_id = p.source_id AND sa.alias_slug = p.slug AND sa.notes = 'rename'
+WHERE p.deleted_at IS NOT NULL AND p.slug NOT LIKE '%/%'
+  AND p.database_only_reason IS DISTINCT FROM 'origin_twin'
+ORDER BY p.deleted_at DESC;
+COMMIT;
+```
+
+To recover any listed pre-purge tombstone after upgrading to a fixed release:
+
+```bash
+gbrain get <slug> --source-id <source_id> --include-deleted
+gbrain restore <slug> --source-id <source_id> --force
+```
+
+On an unmanaged brain whose markdown file was already unlinked from disk, add `--detach` to `gbrain restore` (or restore the file from Git first). Once restored on a fixed release, `extract_facts` will not re-delete the page while its unmoved records remain attached. If you intentionally want to discard a held tombstone after review, use `gbrain pages purge-deleted --older-than <N>h --dry-run` and confirm with `--yes`. Purging a page doesn't remove facts that a redirect had already moved to another page; `gbrain forget` does.
+
+**2. Distinguish already-purged records (backup restoration required):**
+
+Once retention purge has hard-deleted a phantom tombstone, `gbrain restore` cannot recover it and `pages purge-deleted --dry-run` no longer lists it:
+
+- **Database rows** (`raw_data`, `entity_identities`, `takes`, `tags`, `link_transitions`, `page_aliases`, `open_loops`, and `files` metadata rows on managed brains) were cascade-deleted or scrubbed and can only come back from a database backup.
+- **Forensic pointers that survive purge:** `slug_aliases` retains `(source_id, alias_slug, canonical_slug, notes = 'rename')` for redirected root slugs (and `~/.gbrain/audit/phantoms-*.jsonl` logs past `"outcome":"redirected"` events). On unmanaged brains, `files` rows whose page was hard-deleted retain `page_id IS NULL` under the old `page_slug`, and storage backends (local / B2 / S3 / Supabase) may still hold orphaned attachment blobs under the old `storage_path`.

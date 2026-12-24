@@ -107,7 +107,8 @@ import { TERMINAL_AUDIT_SOURCE, NON_EXTRACTABLE_AUDIT_SOURCE } from '../core/fac
 import { resolveDefaultVisibility, tightenToStoredPage, type FactVisibility } from '../core/facts/visibility.ts';
 import { formatSaveTimeResolutionCounts } from '../core/entities/resolve-on-save.ts';
 import { conversationEntityHints } from '../core/facts/conversation-entity-hints.ts';
-import { nonExtractableAuditFact, outcomeSession, regularPageVersionToken, terminalAuditFact, type DeclinedWindow } from '../core/facts/conversation-window-extract.ts';
+import { rethrowIfAborted } from '../core/abort-check.ts';
+import { nonExtractableAuditFact, outcomeSessionCovers, regularPageVersionToken, terminalAuditFact, type DeclinedWindow } from '../core/facts/conversation-window-extract.ts';
 export { segmentObservationDate } from '../core/facts/conversation-window-extract.ts';
 import { processSegmentedConversationPage, type GrammarPreview } from '../core/facts/conversation-incremental.ts';
 import { countDryRunWholePageWindows, filterCronExcludedPages, mergeNoiseResultCounts, parseIncludeCronFlag, printNoiseSummaryLines, resolveConversationNoisePolicy, shouldReopenNoiseOutcome, skipCronPageByPolicy, type ConversationNoisePolicy } from '../core/facts/conversation-noise-policy.ts';
@@ -361,6 +362,8 @@ export interface ExtractConversationFactsResult {
   facts_inserted: number;
   /** #7438: extracted claims left out because they match a purge tombstone (the rest of the page still publishes). */
   facts_skipped_purged?: number;
+  /** Extracted claims left out because the same words were forgotten in this source. */
+  facts_skipped_withdrawn?: number;
   /** Entity values that reached the shipped deterministic fallback slug path; GBRA-574 `unbacked_keys` of them kept a name key with no page. */
   fallback_slugify_count: number; unbacked_keys?: number;
   /** Entity values kept raw after a best-effort resolution failure. */
@@ -650,7 +653,7 @@ function logLockBusyRateLimited(sourceId: string, slug: string): void {
  * active batch and the facts inserted.
  */
 function publishPageFacts(state: ExtractCoreState, slug: string, rows: Array<NewFact & { row_num: number; source_markdown_slug: string }>,
-  scope: ConversationScope, opts?: { segments?: ConversationSegmentsPublication; priorGateBlocked?: boolean; clearProgressPageId?: number; upsertProgress?: { pageId: number; segmentSha256: Uint8Array; contextHash: Uint8Array; output: WholePageProgressOutput; clearExistingStaged?: boolean } }): Promise<{ deleted: number; facts_inserted: number; duplicates_skipped: number; purged_skipped: number; gate_blocked?: boolean; progress_persisted?: boolean }> {
+  scope: ConversationScope, opts?: { segments?: ConversationSegmentsPublication; priorGateBlocked?: boolean; clearProgressPageId?: number; upsertProgress?: { pageId: number; segmentSha256: Uint8Array; contextHash: Uint8Array; output: WholePageProgressOutput; clearExistingStaged?: boolean } }): Promise<{ deleted: number; facts_inserted: number; duplicates_skipped: number; purged_skipped: number; withdrawn_skipped?: number; gate_blocked?: boolean; progress_persisted?: boolean }> {
   return writeDerivedFacts(state.engine, state.sourceId, slug, async db => {
     const published = await publishConversationFacts(db, state.sourceId, slug, rows, { scope, ...(opts?.segments ? { segments: opts.segments } : {}), ...(opts?.priorGateBlocked ? { priorGateBlocked: true } : {}) });
     if (opts?.upsertProgress) {
@@ -836,7 +839,7 @@ export async function findFreshExtractionOutcomes(
   for (const row of rows) {
     if (outcomes.has(row.slug)) continue;
     const token = expected.get(row.slug);
-    if (!token || row.source_session !== outcomeSession(row.source, row.slug, token) || shouldReopenNoiseOutcome(row.context, opts.scrubberMode)) continue;
+    if (!token || !outcomeSessionCovers(row.source_session, row.source, token) || shouldReopenNoiseOutcome(row.context, opts.scrubberMode)) continue;
     const progOut = typeof row.progress_output === 'string' ? (() => { try { return JSON.parse(row.progress_output); } catch { return null; } })() : row.progress_output;
     if (row.progress_sha && row.progress_sha === sha256Hex(token) && isValidWholePageProgressOutput(progOut)) continue;
     outcomes.set(
@@ -941,7 +944,7 @@ async function processPage(
       fallbackDate: deriveDateContext({ page, ...(fallbackDate ? { fallbackDate } : {}) }).fallbackDate,
       propagateError: (error) =>
         error instanceof BudgetExhausted ||
-        (state.signal?.aborted === true && isAbortError(error)),
+        state.signal?.aborted === true,
     });
     if (fallbackMessages && fallbackMessages.length > 0) {
       messages = fallbackMessages;
@@ -1099,8 +1102,8 @@ async function processPage(
   state.result.facts_inserted += published.facts_inserted;
   state.result.orphan_facts_cleaned += published.deleted;
   if (published.duplicates_skipped) process.stderr.write(`[extract-conversation-facts] ${page.slug}: skipped ${published.duplicates_skipped} fact(s) an active fact of the source already states (#7043)\n`);
-  notePurgedSkips(state.result, page.slug, published.purged_skipped);
-  if (published.facts_inserted + published.duplicates_skipped + published.purged_skipped < assembled.rows.filter(row => row.source !== TERMINAL_AUDIT_SOURCE && row.source !== NON_EXTRACTABLE_AUDIT_SOURCE).length) {
+  notePurgedSkips(state.result, page.slug, published.purged_skipped, published.withdrawn_skipped);
+  if (published.facts_inserted + published.duplicates_skipped + published.purged_skipped + (published.withdrawn_skipped ?? 0) < assembled.rows.filter(row => row.source !== TERMINAL_AUDIT_SOURCE && row.source !== NON_EXTRACTABLE_AUDIT_SOURCE).length) {
     process.stderr.write(`[extract-conversation-facts] ${page.slug}: kept its prior facts; this ${scope} run's facts were not published over them (#7013)\n`);
   }
   if (assembled.partialProgressOut) { if (published.progress_persisted) state.result.pages_partial = (state.result.pages_partial ?? 0) + 1; return { newEndIso: null }; }
@@ -1235,13 +1238,9 @@ export async function runExtractConversationFactsCore(
         state.cpMap.delete(cpMapKey(sourceId, page.slug));
       }
 
-      try {
-        await withRefreshingLock(
-          engine,
-          lockId,
-          async () => {
-            // Re-fetch under the advisory lock. Batch enumeration is only a
-            // candidate list; it must never become the snapshot we certify.
+      const runLockedBody = async () => {
+        // Re-fetch under the advisory lock. Batch enumeration is only a
+        // candidate list; it must never become the snapshot we certify.
             const currentSnap = opts.lockPageGuard ? await engine.readPageSnapshot(page.slug, { sourceId }) : null;
             const currentPage = opts.lockPageGuard ? (currentSnap?.page ?? null) : await engine.getPage(page.slug, { sourceId });
             if (!currentPage || currentPage.deleted_at) { state.result.pages_skipped_disappeared++; return { newEndIso: null }; }
@@ -1268,11 +1267,12 @@ export async function runExtractConversationFactsCore(
               if (newestEnd) state.cpMap.set(cpMapKey(sourceId, currentPage.slug), newestEnd);
               return { newEndIso: newestEnd };
             }
-            const snapshot = await preparePageSnapshot(engine, currentPage, { allowSidecar: !state.disableSidecarRead });
-            return processPage(state, snapshot, opts.sinceIso);
-          },
-          { ttlMinutes: PER_PAGE_LOCK_TTL_MINUTES },
-        ).then(() => undefined);
+        const snapshot = await preparePageSnapshot(engine, currentPage, { allowSidecar: !state.disableSidecarRead });
+        return processPage(state, snapshot, opts.sinceIso);
+      };
+      if (dryRun) { await runLockedBody(); return; }
+      try {
+        await withRefreshingLock(engine, lockId, runLockedBody, { ttlMinutes: PER_PAGE_LOCK_TTL_MINUTES }).then(() => undefined);
       } catch (err) {
         if (err instanceof LockUnavailableError) {
           // D6: skip-and-continue. Page stays in backlog; next
@@ -1310,7 +1310,7 @@ export async function runExtractConversationFactsCore(
         try {
           await processPageWithLock(page);
         } catch (error) {
-          if (isAbortError(error) || error instanceof BudgetExhausted || stopsRun(error)) throw error;
+          if (signal?.aborted || isAbortError(error) || error instanceof BudgetExhausted || stopsRun(error)) throw error;
           recordPageFailure(result, sourceId, slug, error);
         }
       }
@@ -1375,19 +1375,14 @@ export async function runExtractConversationFactsCore(
             workers,
             signal,
             onItem: (page) => processPageWithLock(page),
-            onError: (error) => (isAbortError(error) || stopsRun(error) ? 'abort' : 'continue'),
+            onError: (error) => (signal?.aborted || isAbortError(error) || stopsRun(error) ? 'abort' : 'continue'),
             failureLabel: (page) => page.slug,
           });
           const cancellation = poolResult.failures.find((failure) =>
             isAbortError(failure.error) || stopsRun(failure.error),
           );
           if (cancellation) throw cancellation.error;
-          if (signal?.aborted) {
-            if (signal.reason instanceof Error) throw signal.reason;
-            throw Object.assign(new Error('caller cancelled'), {
-              name: 'AbortError',
-            });
-          }
+          rethrowIfAborted(signal, 'caller cancelled');
           for (const failure of poolResult.failures) recordPageFailure(result, sourceId, failure.label, failure.error);
 
           processedPagesCount += claimable.length;
@@ -1402,6 +1397,7 @@ export async function runExtractConversationFactsCore(
     }
 
     // The last partial batch publishes before the final checkpoint flush.
+    rethrowIfAborted(signal, 'extract-conversation-facts aborted');
     await flushManagedBatch(state);
     if (!dryRun) {
       await recordCompleted(engine, checkpointKey(sourceId), cpMapToEntries(state.cpMap));
@@ -1842,6 +1838,8 @@ export async function runExtractConversationFacts(
       aggregate.segments_processed += perSource.segments_processed;
       aggregate.facts_extracted += perSource.facts_extracted;
       aggregate.facts_inserted += perSource.facts_inserted;
+      if (perSource.facts_skipped_purged) aggregate.facts_skipped_purged = (aggregate.facts_skipped_purged ?? 0) + perSource.facts_skipped_purged;
+      if (perSource.facts_skipped_withdrawn) aggregate.facts_skipped_withdrawn = (aggregate.facts_skipped_withdrawn ?? 0) + perSource.facts_skipped_withdrawn;
       aggregate.fallback_slugify_count += perSource.fallback_slugify_count; if (perSource.unbacked_keys) aggregate.unbacked_keys = (aggregate.unbacked_keys ?? 0) + perSource.unbacked_keys;
       aggregate.resolution_errors += perSource.resolution_errors;
       if (perSource.slot_tagging_failed) aggregate.slot_tagging_failed = (aggregate.slot_tagging_failed ?? 0) + perSource.slot_tagging_failed;

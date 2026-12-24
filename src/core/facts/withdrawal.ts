@@ -1,8 +1,8 @@
 import type { BrainEngine } from '../engine.ts';
-import { renderFactsTable, type ParsedFact } from '../facts-fence.ts';
+import type { ParsedFact } from '../facts-fence.ts';
 import { OperationError, opError, type WithdrawnDetail } from '../ops/contract.ts';
 import { fenceOperationError } from '../fence-repair/refusal.ts';
-import { withdrawnFact, withdrawalFenceBlocks } from './withdrawal-overlay.ts';
+import { strikeFactsFenceRows, withdrawnFact, withdrawalFenceBlocks } from './withdrawal-overlay.ts';
 import { ambiguousFenceClaims, discoverWithdrawalTargets, withdrawalDiscoveryFailure, withdrawalMatchBatches } from './withdrawal-discovery.ts';
 import { dropPurgedFenceRows } from './purge-overlay.ts';
 import { remoteProvenanceFloorSql } from '../search/private-visibility.ts';
@@ -97,6 +97,18 @@ export async function planFactWithdrawal(engine: BrainEngine, id: number, source
   return { visibility, fact, fact_hash, subject, expired: expired === true, existing, affected, slugs };
 }
 
+/** Whether withdrawing fact `id` would expire another active fact with it, among the rows `expireFactsByWithdrawal` reaches. */
+export async function withdrawsOtherFacts(engine: BrainEngine, id: number, sourceId: string): Promise<boolean> {
+  const rows = await engine.executeRaw(
+    `SELECT 1
+       FROM (SELECT visibility, gbrain_fact_fingerprint(fact) AS fact_hash, ${factWithdrawalSubjectSql('facts')} AS subject FROM facts WHERE id = $1 AND source_id = $2) t
+       JOIN facts o ON o.source_id = $2 AND o.visibility = t.visibility AND gbrain_fact_fingerprint(o.fact) = t.fact_hash AND o.id <> $1
+        AND (t.subject = '*' OR o.entity_slug = t.subject OR (${unbackedEntitySql('o')} AND NOT ${ownedMemorySubjectSql('t.subject')}) OR (${onOwnedMemoryPageSql('o')} AND o.source_markdown_slug = t.subject))
+        AND o.expired_at IS NULL AND (o.valid_until IS NULL OR o.valid_until > now()) AND NOT ${outcomeMarkerSql('o')}
+      LIMIT 1`, [id, sourceId]);
+  return rows.length > 0;
+}
+
 export async function recordFactWithdrawal(
   engine: BrainEngine, id: number, sourceId: string, worldOnly = false,
   opts: { requestId?: string; publicationId?: string; semanticReview?: boolean; excludePrivate?: boolean; beliefReport?: { appended: number }; commitMeta?: { found?: boolean; subject?: string; visibility?: string; expiredIds?: number[] }; memberPage?: string;
@@ -169,8 +181,12 @@ export async function recordFactWithdrawal(
       }
       // Wave B (spec 11): a segmented page's withdrawn rows are struck in the segment holding the fence, a new
       // generation whose flip retires only the chunks of the occurrences it rewrote.
-      const segmented = affected.length ? await tx.executeRaw<{ id: number; slug: string }>(`SELECT id,slug FROM pages
-        WHERE source_id=$1 AND slug=ANY($2::text[]) AND body_storage='segmented'`, [sourceId, affected.map(page => page.slug)]) : [];
+      const affectedRows = affected.length ? await tx.executeRaw<{ id: number; slug: string; body_storage: string | null; knowledge_revision: string | null; body_generation: number | null }>(
+        'SELECT id,slug,body_storage,knowledge_revision::text AS knowledge_revision,body_generation FROM pages WHERE source_id=$1 AND slug=ANY($2::text[])',
+        [sourceId, affected.map(page => page.slug)],
+      ) : [];
+      const priorById = new Map(affectedRows.map(r => [Number(r.id), { revision: r.knowledge_revision, bodyGeneration: r.body_generation == null ? null : Number(r.body_generation) }]));
+      const segmented = affectedRows.filter(r => r.body_storage === 'segmented');
       if (segmented.length) {
         const { rewriteLiveSegmentedFences } = await import('../page-body/segment-rewrite.ts');
         for (const page of segmented) await rewriteLiveSegmentedFences(tx, Number(page.id), fence => preserveWithdrawnFenceRows(tx, sourceId, fence, page.slug));
@@ -181,8 +197,25 @@ export async function recordFactWithdrawal(
         `UPDATE pages SET knowledge_revision=gen_random_uuid(),text_projection_revision=NULL,embedding_signature=NULL
           WHERE source_id=$1 AND slug=ANY($2::text[]) AND body_storage<>'segmented' RETURNING id,slug,knowledge_revision`, [sourceId, affected.map(page => page.slug)]) : [];
       if (inline.length) await tx.executeRaw('DELETE FROM content_chunks WHERE page_id=ANY($1::integer[])', [inline.map(page => page.id)]);
-      const pages = [...inline, ...segmented.length ? await tx.executeRaw<{ id: number; slug: string; knowledge_revision: string }>(
-        'SELECT id,slug,knowledge_revision FROM pages WHERE id=ANY($1::int[])', [segmented.map(page => page.id)]) : []];
+      const segmentedPages = segmented.length ? await tx.executeRaw<{ id: number; slug: string; knowledge_revision: string; body_generation: number | null }>(
+        'SELECT id,slug,knowledge_revision,body_generation FROM pages WHERE id=ANY($1::int[])', [segmented.map(page => page.id)]) : [];
+      const pages: Array<{ id: number; slug: string; knowledge_revision: string; body_generation?: number | null }> = [...inline, ...segmentedPages];
+      if (pages.length) {
+        const { advanceCoverageOnFactsFenceRewriteSql } = await import('../engine-sql/derived-coverage.ts');
+        const { isMissingDerivedCoverageSchemaError } = await import('./durable-coverage.ts');
+        for (const page of pages) {
+          const prior = priorById.get(Number(page.id));
+          await advanceCoverageOnFactsFenceRewriteSql(tx, {
+            pageId: Number(page.id),
+            readRevision: page.knowledge_revision,
+            bodyGeneration: page.body_generation == null ? null : Number(page.body_generation),
+            previousRevision: prior?.revision ?? null,
+            previousBodyGeneration: prior?.bodyGeneration ?? null,
+            inTransaction: true,
+            lockedPage: { id: Number(page.id), knowledgeRevision: page.knowledge_revision, deletedAt: null },
+          }).catch(err => { if (!isMissingDerivedCoverageSchemaError(err)) throw err; });
+        }
+      }
       if (opts.requestId && !opts.publication) {
         await tx.executeRaw(`INSERT INTO persistence_effects(request_id,kind,data,source_id,source_incarnation,worktree_id)
           SELECT $1::uuid,k.kind,$3::text::jsonb,s.id,s.incarnation,b.worktree_id
@@ -268,11 +301,12 @@ export async function preserveWithdrawnFenceRows(engine: BrainEngine, sourceId: 
     if (block.parsed.warnings.length) continue;
     const dates = await withdrawalDates(engine, sourceId, block.parsed.facts, subject ?? null);
     if (!dates.size) continue;
-    const facts = block.parsed.facts.map(f => {
+    const strikeRows = new Map<number, ParsedFact>();
+    for (const f of block.parsed.facts) {
       const date = dates.get(f.rowNum);
-      return date ? withdrawnFact(f, date) : f;
-    });
-    body = body.slice(0, block.start) + renderFactsTable(facts) + body.slice(block.end);
+      if (date) strikeRows.set(f.rowNum, withdrawnFact(f, date));
+    }
+    body = body.slice(0, block.start) + strikeFactsFenceRows(body.slice(block.start, block.end), strikeRows) + body.slice(block.end);
   }
   return body;
 }
@@ -326,9 +360,13 @@ export async function isFactPurged(engine: BrainEngine, sourceId: string, visibi
   return engine.isFactPurged(sourceId, visibility, claim, entitySlug);
 }
 
-/** Writers check this before isFactWithdrawn so a purged claim refuses with typed purged_content, before any provider work. */
-export async function assertFactNotPurged(engine: BrainEngine, sourceId: string, input: { visibility: string; fact: string; entity_slug: string | null }): Promise<void> {
-  if (!await isFactPurged(engine, sourceId, input.visibility, input.fact, input.entity_slug)) return;
+/**
+ * Writers check this before isFactWithdrawn so a purged claim refuses with typed purged_content, before any provider work.
+ * A purge at either visibility refuses the claim.
+ */
+export async function assertFactNotPurged(engine: BrainEngine, sourceId: string, input: { fact: string; entity_slug: string | null }): Promise<void> {
+  if (!await isFactPurged(engine, sourceId, 'world', input.fact, input.entity_slug)
+    && !await isFactPurged(engine, sourceId, 'private', input.fact, input.entity_slug)) return;
   throw opError('purged_content', 'purged_content: this claim was purged from this source and cannot be saved again.',
     'Purged content stays out of the brain. If it is still true, remember it in new words; only the owner can clear a purge tombstone.');
 }

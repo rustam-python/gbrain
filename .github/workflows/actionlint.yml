@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   actionlint:
+    # Undo without a commit: gh variable set LINUX_JOBS_ON_GITHUB --body true (docs/TESTING.md#ci-runner-capacity).
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

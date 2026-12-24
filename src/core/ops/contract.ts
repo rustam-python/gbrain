@@ -277,6 +277,13 @@ export interface ParamDef {
   actsWhenTrue?: boolean;
   /** GST-927: the param has no effect without this one, so any value of it reads as omitted when that param is absent. Not in tools/list. */
   appliesWith?: string;
+  /**
+   * #13044: opt this optional param out of absent-idiom coercion (`''`, `null`, etc.) in `normalizeOptionalParams`
+   * and reject `null` in `findInvalidParam` instead of skipping it. Only true omission (`undefined`) counts as
+   * omitted; used on destructive/mutating selectors whose omission widens a delete or redirects to an ambient source.
+   * Not in tools/list.
+   */
+  strictOptional?: boolean;
   items?: ParamDef;
   /** Object members (O-DX-3); a member with `required: true` lands in the schema's `required`. */
   properties?: Record<string, ParamDef>;
@@ -890,6 +897,8 @@ export interface Operation {
    * parameter, so a client that never read the schema gets the whole required shape, not only the nearest name.
    */
   callShape?: string;
+  /** Throws when the call is refused whatever the brain holds. A write runs it before the saved-rule check reads the brain (operation-load.ts). */
+  refuse?: (ctx: OperationContext, params: Record<string, unknown>) => void;
   handler: (ctx: OperationContext, params: Record<string, unknown>) => Promise<unknown>;
   outputRedaction: OutputRedactionPolicy;
   mutating?: boolean;

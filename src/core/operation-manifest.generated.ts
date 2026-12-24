@@ -129,6 +129,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "type": "string",
         "description": "Profile facet (diet, allergy, size.shoe, brand, style, constraint, schedule, household, instruction, other); no entity: your own profile.",
         "fullSurfaceOnly": true
+      },
+      "promote_from_library": {
+        "type": "boolean",
+        "description": "Explicit opt-in to save a quoted reference-library excerpt into personal memory (requires provenance).",
+        "fullSurfaceOnly": true
       }
     },
     "mutating": true,
@@ -581,6 +586,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "params": {
       "source_id": {
         "type": "string",
+        "strictOptional": true,
         "description": "#4329: source holding the row to soft-delete (a multi-source brain can hold the same slug in several sources). Defaults to ctx.sourceId. Remote callers may only target their write source — federated read grants do not confer delete access."
       },
       "expected_revision": {
@@ -1669,6 +1675,27 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         ],
         "description": "Lowest trust tier to return (the connection floor still applies).",
         "fullSurfaceOnly": true
+      },
+      "libraries": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Scope search to specific reference library slugs.",
+        "fullSurfaceOnly": true
+      },
+      "include_libraries": {
+        "type": "boolean",
+        "description": "Include attached reference libraries (default true; pass false for personal brain only).",
+        "fullSurfaceOnly": true
+      },
+      "library_pins": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Stateless follow-up pins from a prior library_evidence response.",
+        "fullSurfaceOnly": true
       }
     },
     "scope": "read",
@@ -1852,6 +1879,27 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "adaptive_return": {
         "type": "boolean",
         "description": "true for one answer (fewer rows, never empty); omit for breadth.",
+        "fullSurfaceOnly": true
+      },
+      "libraries": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Scope search to specific reference library slugs.",
+        "fullSurfaceOnly": true
+      },
+      "include_libraries": {
+        "type": "boolean",
+        "description": "Include attached reference libraries (default true; pass false for personal brain only).",
+        "fullSurfaceOnly": true
+      },
+      "library_pins": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Stateless follow-up pins from a prior library_evidence response.",
         "fullSurfaceOnly": true
       },
       "autocut": {
@@ -2373,10 +2421,12 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       },
       "link_type": {
         "type": "string",
-        "description": "Only remove edges of this link type (omit = all types)"
+        "strictOptional": true,
+        "description": "Only remove edges of this link type (\"\" = untyped only; omit = all types)"
       },
       "link_source": {
         "type": "string",
+        "strictOptional": true,
         "description": "Only remove edges of this provenance (e.g. citation-graph); omit = any provenance"
       }
     },
@@ -3497,7 +3547,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "params": {
       "source_id": {
         "type": "string",
-        "description": "Exactly one granted source."
+        "description": "Exactly one granted source.",
+        "strictOptional": true
       },
       "source_incarnation": {
         "type": "string",
@@ -4676,6 +4727,58 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "area": "correct",
     "effect": "brain",
+    "destructive": false
+  },
+  {
+    "name": "correct_explain",
+    "mutating": false,
+    "idempotent": true,
+    "outputRedaction": "retrieval",
+    "description": "Local-only diagnostic showing active scoped owner corrections, personal tenancy posture, and recent shadow telemetry counters.",
+    "scope": "read",
+    "localOnly": true,
+    "cliOnly": {
+      "argv": [
+        "gbrain",
+        "correct",
+        "explain"
+      ]
+    },
+    "params": {
+      "source_id": {
+        "type": "string",
+        "description": "Source id (default: bound source)."
+      },
+      "project_id": {
+        "type": "string",
+        "description": "Optional project filter."
+      },
+      "entity_slug": {
+        "type": "string",
+        "description": "Optional entity slug filter."
+      },
+      "room_key": {
+        "type": "string",
+        "description": "Optional room key filter."
+      },
+      "action_class": {
+        "type": "string",
+        "description": "Optional action class filter."
+      },
+      "limit": {
+        "type": "number",
+        "description": "Max recent heartbeat entries to summarize (default 200)."
+      }
+    },
+    "cliHints": {
+      "hidden": true
+    },
+    "annotations": {
+      "title": "correct_explain",
+      "readOnlyHint": true,
+      "idempotentHint": true
+    },
+    "effect": "read",
     "destructive": false
   },
   {
@@ -7022,7 +7125,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       }
     },
     "cliHints": {
-      "name": "episode-query",
+      "name": "episodes query",
       "hidden": true
     },
     "destructive": false
@@ -7678,6 +7781,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       },
       "source_id": {
         "type": "string",
+        "strictOptional": true,
         "description": "Source the member page lives in. Defaults to the routed source ('default')."
       }
     },
@@ -7895,6 +7999,27 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "minimum": 200,
         "description": "Cap on fact (then results) text, 200-12000; whole items only, truncated says if cut.",
         "fullSurfaceOnly": true
+      },
+      "libraries": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Scope search to specific reference library slugs.",
+        "fullSurfaceOnly": true
+      },
+      "include_libraries": {
+        "type": "boolean",
+        "description": "Include attached reference libraries (default true; pass false for personal brain only).",
+        "fullSurfaceOnly": true
+      },
+      "library_pins": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Stateless follow-up pins from a prior library_evidence response.",
+        "fullSurfaceOnly": true
       }
     },
     "scope": "read",
@@ -8028,6 +8153,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "description": "true: add what needs you this week at home and on your teams (at_risk field).",
         "fullSurfaceOnly": true,
         "actsWhenTrue": true
+      },
+      "project": {
+        "type": "string",
+        "description": "Authorized project scope for project-scoped bounded memory items.",
+        "fullSurfaceOnly": true
       }
     },
     "scope": "read",
@@ -8922,6 +9052,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "params": {
       "source_id": {
         "type": "string",
+        "strictOptional": true,
         "description": "Source to clear. Required unless all_sources=true."
       },
       "all_sources": {
@@ -9259,6 +9390,49 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "localOnly": false,
     "area": "admin",
     "effect": "brain",
+    "destructive": false
+  },
+  {
+    "name": "library_list",
+    "idempotent": true,
+    "mutating": false,
+    "scope": "read",
+    "outputRedaction": "no_stored_text",
+    "description": "List attached external reference libraries authorized for this caller (read-only).",
+    "params": {},
+    "annotations": {
+      "title": "list reference libraries",
+      "readOnlyHint": true
+    },
+    "area": "libraries",
+    "effect": "read",
+    "destructive": false
+  },
+  {
+    "name": "library_cite",
+    "idempotent": true,
+    "mutating": false,
+    "scope": "read",
+    "outputRedaction": "retrieval",
+    "description": "Reopen and cryptographically verify a cit:v1 reference-library citation from read-only storage or local cache.",
+    "params": {
+      "citation_id": {
+        "type": "string",
+        "required": true,
+        "description": "Portable cit:v1 citation ID returned by query, search, or recall."
+      },
+      "session_id": {
+        "type": "string",
+        "description": "Optional session ID for taint tracking.",
+        "fullSurfaceOnly": true
+      }
+    },
+    "annotations": {
+      "title": "reopen library citation",
+      "readOnlyHint": true
+    },
+    "area": "libraries",
+    "effect": "read",
     "destructive": false
   },
   {
@@ -9732,6 +9906,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "params": {
       "source_id": {
         "type": "string",
+        "strictOptional": true,
         "description": "Source (default: the current one)."
       },
       "about": {
@@ -9739,6 +9914,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "items": {
           "type": "string"
         },
+        "strictOptional": true,
         "description": "Subject page slugs to reclassify; only the records about them are re-placed."
       },
       "role": {
@@ -9751,6 +9927,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
           "home",
           "other"
         ],
+        "strictOptional": true,
         "description": "The household_role to give each about subject (needs about)."
       }
     },
@@ -10246,5 +10423,115 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "area": "onboarding",
     "effect": "brain",
     "destructive": false
+  },
+  {
+    "name": "task_context",
+    "mutating": false,
+    "idempotent": true,
+    "outputRedaction": "retrieval",
+    "description": "Read-only lookup of the active cross-harness task, append-only owner corrections, pending action intents, and bounded Turn-1 continuity envelope (<= 2 KB).",
+    "params": {
+      "task_id": {
+        "type": "string",
+        "description": "Optional task ID; omits to return the most recent active task."
+      },
+      "source_id": {
+        "type": "string",
+        "description": "Optional source scope."
+      },
+      "owner_id": {
+        "type": "string",
+        "description": "Optional owner scope identifier."
+      },
+      "include_intents": {
+        "type": "boolean",
+        "description": "Include action intents summary (default true)."
+      },
+      "max_bytes": {
+        "type": "number",
+        "description": "Maximum UTF-8 bytes for turn1_envelope (clamped to <= 2048)."
+      }
+    },
+    "callShape": "{\"task_id\":\"tsk_01\"}",
+    "scope": "read",
+    "cliHints": {
+      "hidden": true
+    },
+    "annotations": {
+      "title": "task_context",
+      "readOnlyHint": true,
+      "idempotentHint": true
+    },
+    "area": "continuity",
+    "effect": "read",
+    "destructive": false
+  },
+  {
+    "name": "action_propose",
+    "mutating": true,
+    "destructive": false,
+    "idempotent": true,
+    "writeInference": "none",
+    "outputRedaction": "no_stored_text",
+    "description": "Proposal-only worker submission of an outbound action intent (always starts in proposed state). Rejects self-approval fields (NC-7), disallowed audiences (NC-2), stale facts (NC-3), and occupied effect_slots (NC-6).",
+    "params": {
+      "task_id": {
+        "type": "string",
+        "required": true,
+        "description": "Continuity task ID."
+      },
+      "op_id": {
+        "type": "string",
+        "required": true,
+        "description": "Caller operation ID (unique per owner)."
+      },
+      "channel": {
+        "type": "string",
+        "required": true,
+        "description": "Outbound channel slug (e.g. email, slack)."
+      },
+      "intent_kind": {
+        "type": "string",
+        "required": true,
+        "description": "Action intent kind (e.g. send_email, post_message)."
+      },
+      "audience": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "required": true,
+        "description": "Target recipients/channels."
+      },
+      "payload": {
+        "type": "object",
+        "required": true,
+        "description": "Draft outbound payload object."
+      },
+      "harness_id": {
+        "type": "string",
+        "description": "Proposing harness identifier (openclaw, hermes, codex, claude-code)."
+      },
+      "expected_correction_seq": {
+        "type": "number",
+        "description": "Expected task correction_seq CAS guard."
+      },
+      "owner_id": {
+        "type": "string",
+        "description": "Optional owner scope identifier."
+      }
+    },
+    "callShape": "{\"task_id\":\"tsk_01\",\"op_id\":\"op_01\",\"channel\":\"email\",\"intent_kind\":\"send_email\",\"audience\":[\"internal-review@acme-example.com\"],\"payload\":{\"subject\":\"Q4 Update\",\"body\":\"Q4 ARR = $2.4M\"}}",
+    "scope": "write",
+    "cliHints": {
+      "hidden": true
+    },
+    "annotations": {
+      "title": "action_propose",
+      "destructiveHint": false,
+      "idempotentHint": true
+    },
+    "area": "continuity",
+    "effect": "brain"
   }
 ];

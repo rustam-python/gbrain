@@ -417,6 +417,8 @@ export interface PageReadScope {
   sourceIds?: string[];
   /** Resolved by the trusted operation layer, never from MCP parameters. */
   excludePrivate?: boolean;
+  /** Resolved by the trusted operation layer: exclude life/diary/ rows before resolution or LIMIT. */
+  excludeDiary?: boolean;
   /** Untrusted chunk reads require a verified protected-body index, even with visibility opt-outs. */
   requireSafeChunks?: boolean;
   /** #5575 read floor (eligibility/policy.ts): only pages at or above this tier; a chunk's tier is its page's. */
@@ -1320,6 +1322,8 @@ export interface SearchOpts extends PageReadPolicy {
   vectorLegacyGuard?: boolean;
   /** #6132: pgvector `hnsw.iterative_scan` mode (default relaxed_order), latched by the caller (search/hnsw-iterative-scan.ts). */
   hnswIterativeScan?: import('./search/hnsw-iterative-scan.ts').HnswIterativeScanMode;
+  /** HALFVEC-289839 / AUTOPLAN-290144: resource-gated default-on Postgres halfvec expression HNSW search (false opts out to canonical fp32; search/vector-halfvec-index.ts). */
+  vectorHalfvecIndex?: boolean;
   /** #5989: bounded CJK keyword arm (deadline + meta sink); set by hybrid only (engine-sql/cjk-search.ts). */
   cjkKeyword?: import('./engine-sql/cjk-search.ts').CjkKeywordRun;
   /** GBRA-156: the Postgres keyword arm ranked a bounded sample of its matches, or its OR retry dropped common terms (search/keyword-chunk-match.ts, search/keyword-or-narrow.ts). */
@@ -1432,6 +1436,8 @@ export interface SearchOpts extends PageReadPolicy {
   rankQuery?: string;
   /** #7175: true applies the opt-in keyword phrase factor (`search.keyword_phrase true`); unset or false leaves it off. */
   keywordPhrase?: boolean;
+  /** Opt into the bounded page title-prefix metadata candidate arm on page-grain keyword reads (`match: "keyword"`). */
+  titlePrefix?: boolean;
   /**
    * v0.27.1 / v0.36 (D11): target column for vector search. Two shapes:
    *
@@ -1927,8 +1933,6 @@ export interface OntologyReadOpts extends PageReadScope {
   sourceIds?: string[];
   /** Fact visibility tiers the caller may read; undefined reads every tier. */
   visibility?: Array<'private' | 'world'>;
-  /** Leave out observations whose provenance is a life/diary/ page, before each dimension resolves (remote callers). */
-  excludeDiary?: boolean;
 }
 
 // Raw data
@@ -2414,6 +2418,7 @@ export interface EngineConfig {
   pglite_shared_buffers?: string;
   /** Postgres: connections the module pool may open (a one-shot read: 2); unset keeps GBRAIN_POOL_SIZE or the default. */
   pool_max?: number;
+  /** Set by the mount registry: a mounted brain, so GBRAIN_DIRECT_DATABASE_URL (the host brain's direct route) is never read (#13330). */ mounted?: boolean;
 }
 
 // Errors
@@ -2422,7 +2427,7 @@ export class GBrainError extends Error {
     public problem: string,
     public cause_description: string,
     public fix: string,
-    public docs_url?: string,
+    public docs_url?: string, public reason?: string,
   ) {
     super(`${problem}: ${cause_description}. Fix: ${fix}`);
     this.name = 'GBrainError';

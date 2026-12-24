@@ -54,6 +54,8 @@ const EXTRA_FLAGS: Record<string, string[]> = {
   embed: ['--pace', '--pace-max-concurrency'],
   // sync shares the same pace surface via env/config plus CLI passthrough.
   sync: ['--pace', '--pace-max-concurrency'],
+  // reindex-search-vector ran only with --yes once; it asks nothing now, and scripts that pass it keep working.
+  'reindex-search-vector': ['--yes'],
   // Deferred persistence routing reaches runForget in recall.ts two levels deep;
   // `forget --purge` hands off from there to src/commands/forget-purge.ts.
   forget: ['--reason', '--request-id', '--purge', '--dry-run', '--yes', '--match', '--status', '--vacuum', '--all-subjects'],
@@ -81,6 +83,8 @@ const DELEGATED_MODULES: Record<string, string[]> = {
   // post-upgrade shares upgrade.ts and never takes it. A plain `upgrade --dry-run`
   // is the channel preview, parsed by runUpgradeDryRun in upgrade-channel.ts.
   upgrade: ['src/commands/upgrade-restart.ts', 'src/commands/upgrade-channel.ts'],
+  // `transcripts audit-unwritten` parses its own flags in transcripts-audit-unwritten.ts (Stage-1 pre-connect).
+  transcripts: ['src/commands/transcripts-audit-unwritten.ts'],
 };
 
 /**
@@ -103,11 +107,11 @@ const DELEGATED_MODULES: Record<string, string[]> = {
  * `gbrain serve --watch` pass validation. grants/shared-exposure.ts (GST-363)
  * names other commands' flags (auth rescope, mcp grant, doctor) in warning
  * text that setup, mcp, connect, skillpack and auth print. shadow/replay-spawn.ts builds the replay child's argv
- * (`--no-env-file` is a Bun runtime flag for that child, not a flag `engine` parses).
+ * and bun-start-flags.ts every other child's: Bun's runtime flags, not flags a command parses.
  * upgrade-binary-hints.ts prints scripts/install.sh recovery commands (`--no-init`,
  * `--prefix`, `--version`) for another executable, not flags parsed by upgrade or post-upgrade.
  */
-const EXCLUDED_MODULES = ['thin-client-routing.ts', 'persistence-delegate.ts', 'job-isolation.ts', 'strict-args.ts', 'direct-pool-profile.ts', 'flag-equals.ts', 'shared-exposure.ts', 'replay-spawn.ts', 'upgrade-binary-hints.ts'];
+const EXCLUDED_MODULES = ['thin-client-routing.ts', 'persistence-delegate.ts', 'job-isolation.ts', 'strict-args.ts', 'direct-pool-profile.ts', 'flag-equals.ts', 'shared-exposure.ts', 'replay-spawn.ts', 'bun-start-flags.ts', 'upgrade-binary-hints.ts', 'transcripts-audit-unwritten.ts'];
 
 function isExcludedModule(p: string): boolean {
   // Basename comparison is path-separator agnostic: on Windows p ends in

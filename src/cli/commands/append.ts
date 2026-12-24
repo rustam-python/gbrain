@@ -24,7 +24,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { BrainEngine } from '../../core/engine.ts';
 import type { CliDispatchContext } from '../command-table.ts';
-import { loadConfig, isThinClient } from '../../core/config.ts';
+import { isThinClient } from '../../core/config.ts';
+import { tryLoadConfig } from '../safe-config.ts';
 import { resolveCallerPath } from '../../core/caller-path.ts';
 import { getCliOptions } from '../../core/cli-options.ts';
 import { currentCliWriteWait, replayWhilePending } from '../../core/persistence/write-wait.ts';
@@ -37,7 +38,7 @@ import { maybeDelegateLocalOperation, residentPersistenceConfig } from '../../co
 import { inspectLockHolder } from '../../core/pglite-lock.ts';
 import { detectBinaryNullByte, detectBinarySignature } from '../../core/capture-content.ts';
 import { readStdinPayload } from '../../core/stdin-read.ts';
-import { finishCliTeardown, setCliExitVerdict, writeStdoutFinal } from '../../core/cli-force-exit.ts';
+import { finishCliTeardown, jsonRequested, setCliExitVerdict, writeStdoutFinal } from '../../core/cli-force-exit.ts';
 import { usageError, writeCliError } from '../cli-error.ts';
 import { callRemoteTool, stringUploadBody, toolCallFrameBytes, unpackToolResult, uploadPageBody, type UploadBody, type UploadToolCall } from '../../core/mcp-client.ts';
 
@@ -63,7 +64,7 @@ export interface PageWriteCaller {
  * false` leaves an engine `connect` shares with the caller to the caller.
  */
 export function pageWriteCaller(connect: () => Promise<BrainEngine>, source: string | null, opts: { teardown?: boolean } = {}): PageWriteCaller {
-  const cfg = loadConfig();
+  const cfg = tryLoadConfig();
   const cli = getCliOptions();
   const writeWaitMs = currentCliWriteWait().waitMs;
   if (isThinClient(cfg)) {
@@ -171,7 +172,7 @@ export async function fileUploadBody(path: string): Promise<UploadBody> {
 async function reportFailure(error: unknown, command: string, json: boolean, requestId: string | undefined): Promise<void> {
   const { reportPersistenceCliError } = await import('../../commands/persistence-delegate.ts');
   const receipt = !(error instanceof OperationError) || !!error.writeRequest;
-  if (!receipt || !await reportPersistenceCliError(error, json || !!(error as OperationError)?.writeRequest)) setCliExitVerdict(writeCliError(error, command));
+  if (!receipt || !await reportPersistenceCliError(error, json || !!(error as OperationError)?.writeRequest)) setCliExitVerdict(writeCliError(error, command, { json }));
   if (requestId) process.stderr.write(`Retry the same ${command} with --request-id ${requestId}.\n`);
 }
 
@@ -222,7 +223,8 @@ export function parseAppendArgs(args: string[]): AppendArgs {
     const arg = args[i]!;
     if (arg === '--') { if (args[i + 1] !== undefined && out.slug === undefined) out.slug = args[++i]; continue; }
     if (arg === '--help' || arg === '-h') { out.help = true; continue; }
-    if (arg === '--json') { out.json = true; continue; }
+    if (arg === '--json' || arg === '--json=true') { out.json = true; continue; }
+    if (arg.startsWith('--json=')) throw usageError('--json is a switch and takes no value.', 'Write --json on its own, or leave it out.');
     if (arg === '--refuse-lowering') { out.refuse_lowering = true; continue; }
     const m = /^(--[a-z-]+)(?:=(.*))?$/s.exec(arg);
     if (m && APPEND_FLAGS[m[1]!]) {
@@ -401,7 +403,7 @@ export async function runPutFile(op: { name: string; cliHints?: { stdin?: string
     try { size = statSync(resolvedPath).size; } catch (error) {
       throw usageError(`Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`, 'Pass --file a readable text file.');
     }
-    const thin = isThinClient(loadConfig());
+    const thin = isThinClient(tryLoadConfig());
     if (size <= PAGE_MAX_BYTES) {
       const content = decodeTextInput(readFileSync(resolvedPath), path);
       if (!thin || toolCallFrameBytes('put_page', { ...params, content }) <= DIRECT_FRAME_MAX_BYTES) {
@@ -448,7 +450,8 @@ export async function runPutFile(op: { name: string; cliHints?: { stdin?: string
     const output = opts.format('put_page', result, params);
     if (output) await writeStdoutFinal(output);
   } catch (error) {
-    await reportFailure(error, 'put', params.json === true, typeof params.request_id === 'string' ? params.request_id : undefined);
+    const json = params.json === true || (params.json === undefined && (jsonRequested(['put', ...args]) || jsonRequested(process.argv.slice(2))));
+    await reportFailure(error, 'put', json, typeof params.request_id === 'string' ? params.request_id : undefined);
   } finally {
     await caller?.close();
     if (engine) await finishCliTeardown({ engine: await engine, drainTimeoutMs: 1000 });
@@ -468,9 +471,10 @@ export async function runPutFile(op: { name: string; cliHints?: { stdin?: string
  */
 async function streamLocalPage(connect: () => Promise<BrainEngine>, path: string, slug: string, source: string | null, params: Record<string, unknown>,
   content: { head?: { skip: number; bytes: Uint8Array }; provenance?: { source_kind: string | null; source_uri: string | null; ingested_via: string | null } } = {}): Promise<ImportResult | null> {
-  const resident = residentPersistenceConfig(loadConfig());
-  if (resident?.engine === 'pglite' && resident.database_path && !resident.database_url) {
-    const holder = inspectLockHolder(resident.database_path);
+  const resident = residentPersistenceConfig(tryLoadConfig());
+  const { inspectPgliteDatabasePath } = await import('../../core/pglite-path-inspect.ts');
+  if (resident?.engine === 'pglite' && typeof resident.database_path === 'string' && !resident.database_url && inspectPgliteDatabasePath(resident.database_path) === null) {
+    const holder = inspectLockHolder(resident.database_path.trim());
     if (holder.held && holder.pid !== process.pid) return null;
   }
   const engine = await connect();
@@ -501,7 +505,7 @@ async function streamLocalPage(connect: () => Promise<BrainEngine>, path: string
   }
   const { assertUnsourcedPutKeepsSource } = await import('../../core/persistence/unsourced-put-fork.ts');
   await assertUnsourcedPutKeepsSource(
-    { engine, config: loadConfig(), remote: false, ...(localSourceImplicit && !enforced ? { localSourceImplicit: true } : {}), ...(localSourceFromCheckout && !enforced ? { localSourceFromCheckout: true } : {}) } as import('../../core/ops/contract.ts').OperationContext,
+    { engine, config: tryLoadConfig(), remote: false, ...(localSourceImplicit && !enforced ? { localSourceImplicit: true } : {}), ...(localSourceFromCheckout && !enforced ? { localSourceFromCheckout: true } : {}) } as import('../../core/ops/contract.ts').OperationContext,
     sourceId, { ...params, slug }, { operation: 'put_page' },
   );
   assertPageRevision(await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true }), engineMutationPrecondition(parseMutationPrecondition(params)));

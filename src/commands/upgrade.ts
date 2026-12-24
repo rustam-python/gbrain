@@ -1,4 +1,5 @@
 import type { BrainEngine } from '../core/engine.ts';
+import { BUN_START_FLAGS } from '../core/bun-start-flags.ts';
 import { execFileSync, spawnSync } from '../core/spawn.ts';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, realpathSync } from 'fs';
 import { basename, join, dirname, resolve, win32 } from 'path';
@@ -29,6 +30,7 @@ import {
 } from '../core/bun-floor.ts';
 import { askBunForBinDir, bunShimDir, moveAsideOrphanedShim, shimLinked } from './upgrade-windows-shim.ts';
 import { printAlphaBinaryFailure, printStableBinaryFailure } from './upgrade-binary-hints.ts';
+import { checkUpgradeMacOsRemovableVolumeRisk } from './macos-removable-volume-host.ts';
 export { binaryKeyRecoveryHint } from './upgrade-binary-hints.ts';
 
 const GBRAIN_GITHUB_REPO = 'garrytan/gbrain';
@@ -81,6 +83,8 @@ export async function runUpgrade(args: string[], opts: { targetVersion?: string 
   if (stableTarget === 'stop') return;
   if (stableTarget) opts = { ...opts, targetVersion: stableTarget.version };
   if (!swapOnly && !noRestart && !await preflightHostRestart(restartOpts)) return;
+  const preMacVolumeRisk = !swapOnly ? await checkUpgradeMacOsRemovableVolumeRisk(method).catch(() => null) : null;
+  if (preMacVolumeRisk) console.warn(`Warning: ${preMacVolumeRisk.message}`);
 
   let upgraded = false;
   const recovery: SmokeRecovery = { method, oldVersion };
@@ -309,6 +313,8 @@ export async function runUpgrade(args: string[], opts: { targetVersion?: string 
   console.log(unchanged ? `Binary: no newer version installed (still ${newVersion})` : `Binary: installed ${newVersion || 'a new version (could not verify)'}`);
   console.log(migrationsLine);
   console.log(restartLine);
+  const postMacVolumeRisk = await checkUpgradeMacOsRemovableVolumeRisk(method).catch(() => null);
+  if (postMacVolumeRisk) console.warn(`Warning: ${postMacVolumeRisk.message}`);
   // #6317 (I2): the supervisor proves data movement once serve and the workers run the new build.
   console.log(`Next: ${MOVEMENT_SUPERVISOR_STEP}`);
 }
@@ -470,17 +476,16 @@ function refuseForBunFloor(target: TargetFloor, targetVersion: string | undefine
 interface SmokeRecovery { method: string; oldVersion: string; repoRoot?: string; previousSha?: string }
 
 /**
- * #10536: how to run the gbrain this upgrade installed, so the checks after the swap never depend on the PATH of the
- * shell that ran the upgrade (a non-interactive shell often lacks Bun's bin directory). A release binary is replaced in
- * place. A bun or bun-link install runs the updated package's own entry with the Bun running this upgrade, never a
- * launcher in Bun's bin directory, which can be a Windows shim, sit under a BUN_INSTALL_BIN of the caller's or run another
- * install. With no entry on disk, a bare `gbrain` on PATH is the fallback.
+ * #10536: how to run the gbrain this upgrade installed, so the checks after the swap never depend on the caller's PATH,
+ * which often lacks Bun's bin directory. A release binary is replaced in place. A bun or bun-link install runs the updated
+ * package's own entry with the Bun running this upgrade, never a launcher in Bun's bin directory: that can be a Windows
+ * shim, sit under the caller's BUN_INSTALL_BIN or run another install. Without an entry, it's a bare `gbrain` on PATH.
  */
 function installedGbrain(method: string): [string, ...string[]] {
   if (method === 'binary') return [process.execPath && existsSync(process.execPath) ? process.execPath : 'gbrain'];
   const root = method === 'bun' ? join(resolveBunGlobalRoot(), 'node_modules', 'gbrain') : method === 'bun-link' ? detectBunLink()?.repoRoot : undefined;
   const entry = root ? join(root, 'src', 'cli.ts') : undefined;
-  return entry && existsSync(entry) ? [process.execPath, entry] : ['gbrain'];
+  return entry && existsSync(entry) ? [process.execPath, ...BUN_START_FLAGS, entry] : ['gbrain'];
 }
 
 /**
@@ -851,9 +856,9 @@ export async function printSearchModeUpgradeBanner(engine: BrainEngine, opts: { 
  */
 async function applySelfUpgradeSetup(noAutopilotInstall: boolean): Promise<void> {
   try {
-    const { loadConfig, saveConfig } = await import('../core/config.ts');
-    const cfg = loadConfig();
-    if (cfg) {
+    const { loadConfigFileOnly, saveConfig } = await import('../core/config.ts');
+    const cfg = loadConfigFileOnly();
+    if (cfg && !Object.keys(cfg).every((k) => k === 'skills' || k === 'secrets')) {
       const su = cfg.self_upgrade ?? {};
       let changed = false;
       if (su.mode === undefined) {
@@ -967,9 +972,9 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
     // pass, banners, prompts and recovery checks below still run.
     if (exitCode !== undefined && exitCode !== 0) process.exit(finishPostUpgrade(json, report, exitCode, failure));
   } catch (e) {
+    const { isForeignDatabaseError } = await import('../core/foreign-database-guard.ts');
+    if (isForeignDatabaseError(e)) { if (!json) console.error(e.message + (e.suggestion ? '\n' + e.suggestion : '')); process.exit(finishPostUpgrade(json, report, 1, e)); }
     // Surface the error but don't throw — post-upgrade is best-effort.
-    // Users can re-run `gbrain apply-migrations` manually if they want
-    // to retry.
     const msg = e instanceof Error ? e.message : String(e);
     console.error(`\napply-migrations failed: ${msg}`);
     console.error(isThinClient(loadConfig())
@@ -982,22 +987,27 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
   // without replaying DDL a second time when apply-migrations already brought
   // the schema to head.
   try {
-    const { loadConfig: lcSchema, toEngineConfig: toCfgSchema, isThinClient: isThinSchema } = await import('../core/config.ts');
+    const { loadConfig: lcSchema, toEngineConfig: toCfgSchema, isThinClient: isThinSchema, getDbUrlSource } = await import('../core/config.ts');
     const { createEngine } = await import('../core/engine-factory.ts');
+    const { assertNotForeignDatabase } = await import('../core/foreign-database-guard.ts');
     const cfgSchema = lcSchema();
     if (cfgSchema && isThinSchema(cfgSchema)) {
       report.schema = 'skipped_thin_client';
     } else if (cfgSchema) {
       const engine = await createEngine(toCfgSchema(cfgSchema));
+      (await import('../core/published-config.ts')).FILE_CONFIG_BY_ENGINE.set(engine, cfgSchema);
       try {
         await engine.connect(toCfgSchema(cfgSchema));
+        await assertNotForeignDatabase(engine, { source: getDbUrlSource() });
         await engine.initSchema({ ifNeeded: true });
         console.log('  Schema up to date.');
         report.schema = 'up_to_date';
+        await (await import('../core/postgres-engine/vector-halfvec-upgrade.ts')).advancePendingHalfvecOnUpgrade(engine, json, cfgSchema);
 
         // v0.32.3 search-lite mode banner (one-shot, `search.mode_upgrade_notice_shown`).
         await printSearchModeUpgradeBanner(engine, { json });
 
+        for (const id of await (await import('../core/backup/restored-sources.ts')).putBackSkillsSettings(engine).catch(() => [])) console.error(`Put back the settings of the skills source ${id}, which an earlier backup restore had dropped.`); // #13602: best effort; doctor names one that stays (shared_skills_sources)
         // #5876: auto_chronicle now defaults on; one-shot [AGENT] cost + opt-out notice, best-effort.
         await (await import('../core/chronicle/upgrade-notice.ts')).printAutoChronicleUpgradeNotice(engine);
         await (await import('../core/feedback/upgrade-notice.ts')).printRetrievalFeedbackUpgradeNotice(engine);
@@ -1139,9 +1149,9 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
       }
     }
   } catch (e) {
-    // Non-fatal: connection or DDL failure here falls back to the existing
-    // user-facing WARN. apply-migrations.ts:296-302 already surfaces the
-    // hint to run `gbrain init --migrate-only`.
+    const { isForeignDatabaseError } = await import('../core/foreign-database-guard.ts');
+    if (isForeignDatabaseError(e)) { if (!json) console.error(e.message + (e.suggestion ? '\n' + e.suggestion : '')); process.exit(finishPostUpgrade(json, report, 1, e)); }
+    // Non-fatal: connection or DDL failure here falls back to the existing WARN.
     const msg = e instanceof Error ? e.message : String(e);
     console.warn(`\nSchema auto-apply skipped: ${msg}`);
     report.schema = 'skipped';

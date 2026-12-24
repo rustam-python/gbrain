@@ -45,16 +45,16 @@ const REFUSED_OPS = [
   'questions_status', 'rank_entities', 'recall', 'request_tools', 'resolve_slugs', 'schema_explain_type', 'schema_graph',
   'schema_lint', 'schema_review_orphans', 'schema_stats', 'search_by_image', 'search_modes', 'sync_brain_skills',
   'synthesize', 'takes_calibration', 'takes_list', 'takes_scorecard', 'takes_search', 'volunteer_chronicle',
-  'volunteer_context', 'wanted_pages', 'storage_find', 'storage_get', 'storage_list',
+  'volunteer_context', 'wanted_pages', 'storage_find', 'storage_get', 'storage_list', 'library_list', 'library_cite',
   // GST-2988: originals of redacted secrets are the brain owner's, never an enforced member's
   'reveal_secret',
   // hidden operations: no CLI path reaches them (their CLI names are CLI-only commands or gbrain call)
   'advisor', 'code_blast', 'code_callees', 'code_callers', 'code_def', 'code_flow', 'code_refs', 'find_anomalies',
   'find_experts', 'find_orphans', 'get_recent_salience', 'sources_list', 'sources_resolve_path', 'sources_status', 'think',
   'capture', 'list_page_purges', 'list_watches', 'purge_fact', 'unpurge_page', 'unwatch', 'watch_job', 'watch_write_request', 'watch_cron', 'accept_wakeshift_terms', 'connectors_status',
-  'get_recent_transcripts', 'sources_inspect', 'sources_add', 'sources_remove', 'connector_sync',
+  'get_recent_transcripts', 'correct_explain', 'sources_inspect', 'sources_add', 'sources_remove', 'connector_sync',
   'code_traversal_cache_clear', 'migrate_embeddings', 'purge_deleted_pages', 'sync_brain',
-  'policy_check', 'agent_policy', 'policy_snapshot', 'capabilities', 'log_action', 'ledger', 'get_action', 'ledger_entries', 'policy_reserve',
+  'policy_check', 'agent_policy', 'policy_snapshot', 'capabilities', 'log_action', 'ledger', 'get_action', 'ledger_entries', 'policy_reserve', 'task_context', 'action_propose',
   'onboarding_status', 'onboarding_off', 'propose_jobs', 'propose_decide',
   // writes outside the checked set: batch, upload, label, history, fact and queue writes
   'abort_page_upload', 'begin_page_upload', 'commit_page_upload', 'get_page_upload', 'upload_page_part', 'put_pages',
@@ -105,6 +105,7 @@ export const CLI_COMMAND_CLASSES: Readonly<Record<string, EnforcedClass | Enforc
   sources: { default: 'refused', sub: { refresh: 'allowed' } },
   git: { default: 'refused', sub: { 'commit-push': 'write' } },
   works: 'refused',
+  library: 'refused',
   episodes: 'refused',
   recall: 'read',
   hook: 'silent',
@@ -123,7 +124,7 @@ export const CLI_COMMAND_CLASSES: Readonly<Record<string, EnforcedClass | Enforc
     'transcripts', 'models', 'takes', 'onboard', 'founder', 'profile', 'think', 'notability-eval', 'waiting', 'loops', 'household',
     'questions', 'edge-proposals', 'memory-proposals', 'core', 'connectors', 'wakeshift', 'pages', 'quarantine', 'beliefs',
     'trust', 'guests', 'people', 'dedupe', 'watch', 'storage', 'batch', 'code-def', 'code-refs', 'reindex-code', 'reindex-search-vector', 'reindex-frontmatter',
-    'backfill', 'code-callers', 'code-callees', 'repos', 'secrets', 'apple-contacts', 'policy', 'claims', 'ledger', 'onboarding', 'value', 'correct', 'rules', 'propose', 'telemetry', 'relay', 'usage',
+    'backfill', 'code-callers', 'code-callees', 'repos', 'secrets', 'apple-contacts', 'imessage-attachment', 'policy', 'claims', 'ledger', 'onboarding', 'value', 'correct', 'rules', 'propose', 'telemetry', 'relay', 'usage',
   ].map(n => [n, 'refused' as const])),
 };
 

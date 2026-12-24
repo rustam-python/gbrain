@@ -96,7 +96,7 @@ async function firstSessionFor(engine: BrainEngine, req: { trigger?: string; har
 export function makeContextPackIpcHandler(
   engine: BrainEngine,
   defaultSource: string,
-  opts: { firstSessionLane?: FirstSessionLane; deadlineMs?: number } = {},
+  opts: { firstSessionLane?: FirstSessionLane; deadlineMs?: number; stdioMember?: string } = {},
 ): ContextPackHandler {
   const scoped = (fn: ContextPackHandler): ContextPackHandler =>
     (req, progress) => withEngineScope(engine, () => fn(req, progress));
@@ -104,6 +104,18 @@ export function makeContextPackIpcHandler(
     const startedAt = Date.now();
     const sessionId =
       typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId : null;
+
+    if (req.librarySlugsOnly === true) {
+      const { readHostLibrarySlugs } = await import('../core/libraries/host-access.ts');
+      const librarySlugs = await readHostLibrarySlugs(engine, {
+        ...(opts.stdioMember ? { stdioMember: opts.stdioMember } : {}),
+        ...(typeof req.enforcedMember === 'string' ? { enforcedMember: req.enforcedMember } : {}),
+      });
+      const access = req.libraryAccess === true
+        ? { libraryAccess: await (await import('../core/engine-sql/libraries.ts')).readLibraryAccessDigests(engine) }
+        : {};
+      return { text: '', pointers: [], factsCount: 0, mode: 'pack' as const, librarySlugs, ...access };
+    }
 
     // Cathedral 5 — read-only manifest poll (OpenClaw assemble): no assembly,
     // no cursor advance, no banking. One SELECT. A FAILED read omits the
@@ -267,12 +279,17 @@ export function makeContextPackIpcHandler(
       deadlineAt,
       // #8377 (decision A): injected into a model's context, so hot and entity facts below the owner's tier are quoted.
       untrusted: true,
+      ...(typeof req.project === 'string' && req.project.trim() ? { project: req.project.trim() } : {}),
       // includePrivate NEVER set on the push path (D2=A).
       // Cathedral 5: banked checkpoint links ride the assembled pack so the
       // post-compaction SessionStart renders them (fail-open []; links that
       // missed this pack surface on the next boundary — at-least-once).
       ...(checkpointLinks !== undefined ? { checkpointLinks } : {}),
     });
+    if (result.bounded_memory?.outcome === 'opaque_unknown') {
+      if (progress && !progress.timedOut) progress.assembled = result;
+      return result;
+    }
     if (first) {
       result.sections = firstSections;
       result.firstSession = first.state;
