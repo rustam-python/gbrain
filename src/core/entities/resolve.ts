@@ -191,7 +191,9 @@ async function referenceText(engine: BrainEngine, source_id: string, raw: string
   for (const own of [[base, ...inDirs(spelled)], inDirs(fallbackSlugify(base) ?? '')]) {
     const found = await selectLiveSlugs(engine, source_id, own, ctx);
     if (found.length === 1) return found[0].slug;
-    if (found.length > 1) return slugify(base) === spelled ? base : file;
+    // Fork slugify keeps every script: only ASCII-folded bases may shed .md here, or a bare non-ASCII base
+    // ('김-min') gets name-matched against two pages instead of staying a file reference (#13278).
+    if (found.length > 1) return slugify(base) === spelled && /^[ -~]+$/.test(base) ? base : file;
   }
   const titled = (await selectLiveSlugs(engine, source_id, NAME_KEY_PAGE_DIRS.map(dir => `${dir}/${fallbackSlugify(file)}`), ctx))
     .filter(row => normalizeSlug(row.title) === normalizeSlug(file));
