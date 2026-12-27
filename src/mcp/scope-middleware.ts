@@ -29,7 +29,6 @@ import {
   nestedParamCallable,
   paramCallable,
   paramCeiling,
-  paramValueOffSurface,
   type McpSurface,
 } from './surface.ts';
 import { filterScopedEngineSources, resolveScopedDbTarget } from './scope-db-targets.ts';
@@ -383,8 +382,7 @@ function checkStep3SurfaceConfinement(toolName: string, params: Record<string, u
     const cap = paramCeiling(opMeta, key, surface);
     if (cap !== undefined && typeof normalized[key] === 'number' && (normalized[key] as number) > cap) return false;
   }
-  if (nestedHiddenParamKeys(opMeta, normalized, surface).some(p => !nestedParamCallable(opMeta, p, surface))) return false;
-  return paramValueOffSurface(opMeta, normalized, surface) === undefined;
+  return !nestedHiddenParamKeys(opMeta, normalized, surface).some(p => !nestedParamCallable(opMeta, p, surface));
 }
 
 function isNonFalseFlag(v: unknown): boolean {
