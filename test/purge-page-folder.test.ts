@@ -12,7 +12,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tableDigests } from './helpers/purge-snapshots.ts';
 import { cliBrain, NOTES, notePage, type Cli, type CliBrain, type Ran } from './helpers/purge-cli-brain.ts';
@@ -35,7 +35,9 @@ function runPrinted(brain: CliBrain, answer: Record<string, any>): void {
 function pathWithoutGit(brain: CliBrain): Record<string, string> {
   const bin = join(brain.home, 'bin');
   mkdirSync(bin);
-  for (const dir of ['/usr/bin', '/bin']) for (const name of readdirSync(dir)) if (!name.startsWith('git') && !existsSync(join(bin, name))) symlinkSync(join(dir, name), join(bin, name));
+  // lstatSync, not existsSync: a dangling symlink in /usr/bin (e.g. grub-ntldr-img on GitHub images) already occupies the name.
+  const present = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
+  for (const dir of ['/usr/bin', '/bin']) for (const name of readdirSync(dir)) if (!name.startsWith('git') && !present(join(bin, name))) symlinkSync(join(dir, name), join(bin, name));
   return { PATH: bin };
 }
 

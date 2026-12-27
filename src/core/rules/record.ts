@@ -54,7 +54,8 @@ export function ruleIdOf(slug: string): string {
 /** me/no-cto (or rules/me/no-cto) → rules/me/no-cto, or null when it names no scope and name. */
 export function ruleSlugOf(id: string): string | null {
   const bare = id.toLowerCase().startsWith(RULE_PREFIX) ? id.slice(RULE_PREFIX.length) : id;
-  const m = /^(me|team)\/([a-z0-9][a-z0-9-]{0,79})$/.exec(bare.toLowerCase());
+  // Accept every letter/number script slugifyText mints (same classes as SLUG_WORD_CHARS), not ASCII-only.
+  const m = /^(me|team)\/([\p{Ll}\p{Lm}\p{Lo}\p{M}\p{N}][\p{Ll}\p{Lm}\p{Lo}\p{M}\p{N}-]{0,79})$/u.exec(bare.toLowerCase());
   return m ? `${RULE_PREFIX}${m[1]}/${m[2]}` : null;
 }
 

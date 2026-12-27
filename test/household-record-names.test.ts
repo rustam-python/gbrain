@@ -51,7 +51,8 @@ for (const [title, kind, slug] of [
 
 test('a name passed as slug is built in the same way', async () => {
   expect(await add('appointment', 'Dentist', { slug: 'Dr. Lee' })).toBe('household/appointments/dr-lee');
-  expect(await add('appointment', 'Dentist', { slug: 'Зубной врач' })).toBe('household/appointments/зубнои-врач');
+  // Fork ADR-0001 keeps Cyrillic й/ё in slugs (slugifySegment), rather than upstream's й → и fold.
+  expect(await add('appointment', 'Dentist', { slug: 'Зубной врач' })).toBe('household/appointments/зубной-врач');
 }, 120_000);
 
 test('a long title in a script of three bytes a letter fits in a file name', async () => {
