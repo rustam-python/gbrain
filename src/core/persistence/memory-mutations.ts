@@ -570,7 +570,7 @@ async function resolveRememberEntity(ctx: OperationContext, sourceId: string, gi
     not_entity: `entity "${entity}" names a page that is not a person, company or other entity.`,
     no_page: `No page is named "${entity}".`,
   }[miss];
-  const example = candidates[0]?.replace(/^(?=[^/]+$)/, '') ?? `people/${slugifyText(entity, 80)}`;
+  const example = candidates[0]?.replace(/^(?=[^/]+$)/, '/') ?? `people/${slugifyText(entity, 80)}`;
   const error = verbError('invalid_params', `${what}${named} Nothing was saved.`,
     `Pass entity as the page slug with its folder, e.g. entity: "${example}". A slug with a folder saves under that page, even one not written yet; a name without one must match exactly one page.`);
   error.reason = `entity_${miss}`;
