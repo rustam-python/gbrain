@@ -132,6 +132,8 @@ jobs:
 
   macos-26-arm64-fullfsync:
     name: macOS 26 arm64 build & F_FULLFSYNC file+dir runtime proof
+    # Fork: macOS runners are disabled (operator has no macOS); skip on every event.
+    if: ${{ false }}
     runs-on: macos-26
     # Every save waits for the disk here, and the store's tests save many thousands of times.
     timeout-minutes: 60

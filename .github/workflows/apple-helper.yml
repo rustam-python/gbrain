@@ -32,6 +32,8 @@ concurrency:
 jobs:
   helper:
     name: Apple helper (macOS 26)
+    # Fork: macOS runners are disabled (operator has no macOS); skip on every event.
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 45
     defaults:
