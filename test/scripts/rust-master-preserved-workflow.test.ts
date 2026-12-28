@@ -26,6 +26,7 @@ test('contributor-gate runs master\'s copy of the workflow on every PR, with no 
   expect(gate.on.pull_request_target!.branches).toBeUndefined();
   expect(gate.on.pull_request_target!.paths).toBeUndefined();
   expect(gate.on.pull_request_target!.types).toEqual(expect.arrayContaining(['opened', 'synchronize', 'reopened']));
+  // Fork: contributor-gate runs on GitHub-hosted ubuntu-latest (the ubicloud routing test is describe.skip here).
   expect(job['runs-on']).toBe('ubuntu-latest');
   // Every step has its own limit and they fit in the job's, so a hanging step fails by name instead of cancelling the job.
   const limits = job.steps.slice(0, -1).map(step => step['timeout-minutes'] ?? Infinity);

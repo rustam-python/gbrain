@@ -1,0 +1,1 @@
+**Sync merge: upstream release v0.60.890.0 (dc67a8c6836f) merged into the fork; fork identity (GitHub-hosted ubuntu-latest runners, no Vorflux, Cyrillic slug/NFC guards, isRetiredTwin/twin dedup, stress-gate floors and caps) preserved.**
