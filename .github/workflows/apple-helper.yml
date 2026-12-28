@@ -32,8 +32,8 @@ concurrency:
 jobs:
   helper:
     name: Apple helper (macOS 26)
-    # Fork: macOS runners are disabled (operator has no macOS); skip on every event.
-    if: ${{ false }}
+    # Fork: macOS runners are disabled by default (operator has no macOS); opt in via gh variable set ENABLE_MACOS_CI --body true.
+    if: ${{ vars.ENABLE_MACOS_CI == 'true' }}
     runs-on: macos-26
     timeout-minutes: 45
     defaults:
